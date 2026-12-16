@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+oris-core = { path = "../oris-core" }
+sherpa-onnx = "=2.0.4"
+
+[dev-dependencies]
+hound = "3"

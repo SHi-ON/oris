@@ -1,7 +1,11 @@
 //! Sherpa adapter for Oris.
 //!
-//! Stub for now; the Sherpa engine implementation lands in a later work
-//! item.
+//! [`SherpaStt`] is the STT half of the Sherpa engine; the TTS half and
+//! the unified [`SherpaEngine`] land in the next commit.
+
+pub mod stt;
+
+pub use stt::SherpaStt;
 
 /// Name of the engine this adapter provides.
 pub const ENGINE: &str = "sherpa";
