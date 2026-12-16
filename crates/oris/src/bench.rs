@@ -146,8 +146,17 @@ pub fn run(args: BenchArgs, models_dir: Option<PathBuf>) -> Result<(), String> {
             let out = params.out.clone();
             (run_engine(&params, &models_dir)?, out)
         }
-        BenchCommand::Server(_) => {
-            return Err("bench server mode is not implemented yet".to_string());
+        BenchCommand::Server(args) => {
+            let concurrency = parse_u32_list(&args.concurrency, "--concurrency")?;
+            let params = params_from(
+                args.common,
+                &args.threads,
+                concurrency,
+                args.window_secs,
+                args.port,
+            )?;
+            let out = params.out.clone();
+            (run_server(&params, &models_dir)?, out)
         }
     };
     finish_named(&report, out)
@@ -1351,6 +1360,564 @@ fn run_engine(params: &BenchParams, models_dir: &Path) -> Result<Report, String>
 }
 
 // ---------------------------------------------------------------------------
+// Server mode
+// ---------------------------------------------------------------------------
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build();
+    ureq::Agent::from(config)
+}
+
+struct ServerGuard {
+    child: Child,
+    port: u16,
+}
+
+impl ServerGuard {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn kill_and_wait(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn shutdown(mut self) {
+        self.kill_and_wait();
+        verify_port_free(self.port);
+    }
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn verify_port_free(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(_) => {
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "oris bench: warning: port {port} still accepts connections \
+                         after stopping the bench server child"
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn spawn_server(
+    engine: EngineArg,
+    models_dir: &Path,
+    port: u16,
+    threads: u32,
+) -> Result<(ServerGuard, f64), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locating current exe: {e}"))?;
+    let start = Instant::now();
+    let child = Command::new(&exe)
+        .arg("serve")
+        .args(["--engine", backend_name(engine)])
+        .args(["--host", "127.0.0.1"])
+        .args(["--port", &port.to_string()])
+        .args(["--models-dir", &models_dir.to_string_lossy()])
+        .args(["--threads", &threads.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawning `{}` serve: {e}", exe.display()))?;
+    let mut guard = ServerGuard { child, port };
+
+    let ready_url = format!("http://127.0.0.1:{port}/health/ready");
+    let agent = http_agent(Duration::from_secs(2));
+    let deadline = Instant::now() + CHILD_READY_TIMEOUT;
+    loop {
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            return Err(format!(
+                "bench server child exited early ({status}) before answering \
+                 {ready_url}; the port may be in use or the engine failed to load"
+            ));
+        }
+        match agent.get(&ready_url).call() {
+            Ok(response) if response.status().as_u16() == 200 => {
+                return Ok((guard, elapsed_ms(start)));
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "bench server child did not become ready at {ready_url} \
+                 within {}s",
+                CHILD_READY_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn base_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+fn build_multipart(wav: &[u8], boundary: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"0.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+struct HttpCtx<'a> {
+    agent: &'a ureq::Agent,
+    base: &'a str,
+    kind: BenchKind,
+    stt: Option<&'a SttFixture>,
+    tts: Option<&'a TtsFixture>,
+    voice: &'a str,
+}
+
+impl HttpCtx<'_> {
+    fn once(&self, seq: u64) -> RawRep {
+        let start = Instant::now();
+        match self.kind {
+            BenchKind::Stt => {
+                let fixture = self.stt.expect("stt fixture");
+                let boundary = format!("----oris-bench-{}-{seq}", std::process::id());
+                let body = build_multipart(&fixture.bytes, &boundary);
+                let url = format!("{}/v1/audio/transcriptions", self.base);
+                let result = self
+                    .agent
+                    .post(&url)
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .send(body);
+                match result {
+                    Ok(mut response) => {
+                        let status = response.status().as_u16();
+                        let bytes = response.body_mut().read_to_vec().unwrap_or_default();
+                        let latency_ms = elapsed_ms(start);
+                        let text = if status == 200 {
+                            serde_json::from_slice::<serde_json::Value>(&bytes)
+                                .ok()
+                                .and_then(|v| v["text"].as_str().map(str::to_string))
+                        } else {
+                            None
+                        };
+                        match text {
+                            Some(text) => RawRep {
+                                latency_ms,
+                                engine_ms: None,
+                                transcript: Some(text),
+                                output_duration_s: None,
+                                wav_bytes: Some(fixture.bytes.len()),
+                                failed: false,
+                            },
+                            None => RawRep::failed(latency_ms, Some(fixture.bytes.len())),
+                        }
+                    }
+                    Err(_) => RawRep::failed(elapsed_ms(start), Some(fixture.bytes.len())),
+                }
+            }
+            BenchKind::Tts => {
+                let fixture = self.tts.expect("tts fixture");
+                let payload = serde_json::json!({
+                    "input": fixture.text,
+                    "voice": self.voice,
+                    "response_format": "wav",
+                })
+                .to_string();
+                let url = format!("{}/v1/audio/speech", self.base);
+                let result = self
+                    .agent
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .send(payload);
+                match result {
+                    Ok(mut response) => {
+                        let status = response.status().as_u16();
+                        let bytes = response.body_mut().read_to_vec().unwrap_or_default();
+                        let latency_ms = elapsed_ms(start);
+                        let duration_s = if status == 200 {
+                            wav_duration_s(&bytes)
+                        } else {
+                            None
+                        };
+                        match duration_s {
+                            Some(duration_s) => RawRep {
+                                latency_ms,
+                                engine_ms: None,
+                                transcript: None,
+                                output_duration_s: Some(duration_s),
+                                wav_bytes: Some(bytes.len()),
+                                failed: false,
+                            },
+                            None => RawRep::failed(latency_ms, Some(bytes.len())),
+                        }
+                    }
+                    Err(_) => RawRep::failed(elapsed_ms(start), None),
+                }
+            }
+        }
+    }
+
+    fn run_sequential(&self, warmup: u32, reps: u32) -> Vec<RawRep> {
+        let mut seq: u64 = 0;
+        for _ in 0..warmup {
+            seq += 1;
+            let _ = self.once(seq);
+        }
+        (0..reps)
+            .map(|_| {
+                seq += 1;
+                self.once(seq)
+            })
+            .collect()
+    }
+}
+
+fn fetch_voice(agent: &ureq::Agent, base: &str, engine: EngineArg) -> String {
+    let fallback = match engine {
+        EngineArg::Sherpa => "af".to_string(),
+        EngineArg::Nspeech => "af_heart".to_string(),
+    };
+    let url = format!("{base}/v1/audio/voices");
+    let result = agent.get(&url).call();
+    let Ok(mut response) = result else {
+        eprintln!("oris bench: warning: fetching voices failed; using fallback {fallback}");
+        return fallback;
+    };
+    let Ok(bytes) = response.body_mut().read_to_vec() else {
+        return fallback;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return fallback;
+    };
+    let Some(voices) = value["voices"].as_array() else {
+        return fallback;
+    };
+    let ids: Vec<String> = voices
+        .iter()
+        .filter_map(|v| v["id"].as_str().map(str::to_string))
+        .collect();
+    let picked = pick_voice(&ids);
+    if picked.is_empty() { fallback } else { picked }
+}
+
+fn run_server_latency_cell(
+    params: &BenchParams,
+    models_dir: &Path,
+    threads: u32,
+    kind: BenchKind,
+    stt: Option<&SttFixture>,
+    tts: Option<&TtsFixture>,
+) -> Result<Cell, String> {
+    let loadavg_before = read_loadavg1();
+    let (guard, cold_start_ms) = spawn_server(params.engine, models_dir, params.port, threads)?;
+    let pid = guard.pid();
+    let (idle_rss_mib, _) = rss_mib_for_pid(Some(pid));
+    let base = base_url(params.port);
+    let agent = http_agent(HTTP_TIMEOUT);
+    let voice = if kind == BenchKind::Tts {
+        fetch_voice(&agent, &base, params.engine)
+    } else {
+        String::new()
+    };
+    let ctx = HttpCtx {
+        agent: &agent,
+        base: &base,
+        kind,
+        stt,
+        tts,
+        voice: &voice,
+    };
+    let raw = ctx.run_sequential(params.warmup, params.reps);
+    let loadavg_after = read_loadavg1();
+    let spec = CellSpec {
+        backend: backend_name(params.engine),
+        kind,
+        mode: "server",
+        fixture_id: match kind {
+            BenchKind::Stt => stt.expect("stt fixture").id.as_str(),
+            BenchKind::Tts => tts.expect("tts fixture").id.as_str(),
+        },
+        threads,
+        concurrency: 1,
+        cold_start_ms,
+        idle_rss_mib,
+        peak_pid: Some(pid),
+        loadavg_before,
+        loadavg_after,
+        stt_duration_s: stt.map_or(0.0, |f| f.duration_s),
+        tts_fixture: tts,
+        throughput_elapsed_s: None,
+    };
+    let cell = build_cell(&spec, raw);
+    guard.shutdown();
+    Ok(cell)
+}
+
+fn run_concurrency_cell(
+    params: &BenchParams,
+    models_dir: &Path,
+    threads: u32,
+    concurrency: u32,
+    kind: BenchKind,
+    stt: Option<&SttFixture>,
+    tts: Option<&TtsFixture>,
+) -> Result<Cell, String> {
+    let loadavg_before = read_loadavg1();
+    let (guard, cold_start_ms) = spawn_server(params.engine, models_dir, params.port, threads)?;
+    let pid = guard.pid();
+    let (idle_rss_mib, _) = rss_mib_for_pid(Some(pid));
+    let base = base_url(params.port);
+    let probe_agent = http_agent(HTTP_TIMEOUT);
+    let voice = if kind == BenchKind::Tts {
+        fetch_voice(&probe_agent, &base, params.engine)
+    } else {
+        String::new()
+    };
+    // Sequential warmup on the probe connection before the window opens.
+    {
+        let ctx = HttpCtx {
+            agent: &probe_agent,
+            base: &base,
+            kind,
+            stt,
+            tts,
+            voice: &voice,
+        };
+        let mut seq: u64 = 0;
+        for _ in 0..params.warmup {
+            seq += 1;
+            let _ = ctx.once(seq);
+        }
+    }
+
+    let collected: Arc<Mutex<Vec<RawRep>>> = Arc::new(Mutex::new(Vec::new()));
+    let window_start = Instant::now();
+    let deadline = window_start + Duration::from_secs(params.window_secs);
+    std::thread::scope(|scope| {
+        for worker in 0..concurrency {
+            let collected = Arc::clone(&collected);
+            let base_ref = &base;
+            let voice_ref = voice.as_str();
+            scope.spawn(move || {
+                let agent = http_agent(HTTP_TIMEOUT);
+                let ctx = HttpCtx {
+                    agent: &agent,
+                    base: base_ref,
+                    kind,
+                    stt,
+                    tts,
+                    voice: voice_ref,
+                };
+                let mut seq: u64 = u64::from(worker) * 1_000_000;
+                while Instant::now() < deadline {
+                    seq += 1;
+                    let raw = ctx.once(seq);
+                    if let Ok(mut guard) = collected.lock() {
+                        guard.push(raw);
+                    }
+                }
+            });
+        }
+    });
+    let elapsed_s = window_start.elapsed().as_secs_f64();
+    let raw = Arc::try_unwrap(collected)
+        .map(|mutex| mutex.into_inner().unwrap_or_default())
+        .unwrap_or_default();
+    let loadavg_after = read_loadavg1();
+    let spec = CellSpec {
+        backend: backend_name(params.engine),
+        kind,
+        mode: "server",
+        fixture_id: match kind {
+            BenchKind::Stt => stt.expect("stt fixture").id.as_str(),
+            BenchKind::Tts => tts.expect("tts fixture").id.as_str(),
+        },
+        threads,
+        concurrency,
+        cold_start_ms,
+        idle_rss_mib,
+        peak_pid: Some(pid),
+        loadavg_before,
+        loadavg_after,
+        stt_duration_s: stt.map_or(0.0, |f| f.duration_s),
+        tts_fixture: tts,
+        throughput_elapsed_s: Some(elapsed_s),
+    };
+    let cell = build_cell(&spec, raw);
+    guard.shutdown();
+    Ok(cell)
+}
+
+/// Mean valid latency of paired in-process engine reps for one fixture, used
+/// only to derive `http_overhead_ms` for the matching server cell.
+fn paired_engine_mean(
+    params: &BenchParams,
+    threads: u32,
+    kind: BenchKind,
+    stt: Option<&SttFixture>,
+    tts: Option<&TtsFixture>,
+    loaded: &dyn Engine,
+    voice: &str,
+) -> Option<f64> {
+    let raw = run_engine_reps(loaded, kind, stt, tts, voice, params.warmup, params.reps);
+    let spec = CellSpec {
+        backend: backend_name(params.engine),
+        kind,
+        mode: "engine",
+        fixture_id: match kind {
+            BenchKind::Stt => stt.expect("stt fixture").id.as_str(),
+            BenchKind::Tts => tts.expect("tts fixture").id.as_str(),
+        },
+        threads,
+        concurrency: 1,
+        cold_start_ms: 0.0,
+        idle_rss_mib: 0.0,
+        peak_pid: None,
+        loadavg_before: 0.0,
+        loadavg_after: 0.0,
+        stt_duration_s: stt.map_or(0.0, |f| f.duration_s),
+        tts_fixture: tts,
+        throughput_elapsed_s: None,
+    };
+    let cell = build_cell(&spec, raw);
+    if cell.n_valid > 0 {
+        Some(cell.latency_ms.mean)
+    } else {
+        None
+    }
+}
+
+fn run_server(params: &BenchParams, models_dir: &Path) -> Result<Report, String> {
+    let fixtures = load_fixtures(params, models_dir)?;
+    let mut report = new_report(params, &fixtures);
+
+    for &threads in &params.threads {
+        // Index ranges of this thread level's latency cells in report.cells,
+        // so paired overhead can be filled in afterwards.
+        let latency_start = report.cells.len();
+        if params.want_stt {
+            let stt = fixtures.stt.as_ref().expect("stt fixture loaded");
+            report.cells.push(run_server_latency_cell(
+                params,
+                models_dir,
+                threads,
+                BenchKind::Stt,
+                Some(stt),
+                None,
+            )?);
+        }
+        if params.want_tts {
+            for tts in &fixtures.tts {
+                report.cells.push(run_server_latency_cell(
+                    params,
+                    models_dir,
+                    threads,
+                    BenchKind::Tts,
+                    None,
+                    Some(tts),
+                )?);
+            }
+        }
+        let latency_end = report.cells.len();
+
+        // Paired engine cells (not emitted): same fixtures/threads as the
+        // latency cells above, one engine load per kind.
+        if params.want_stt {
+            let stt = fixtures.stt.as_ref().expect("stt fixture loaded");
+            let engine = load_engine(params.engine, BenchKind::Stt, models_dir, threads)?;
+            if let Some(mean) = paired_engine_mean(
+                params,
+                threads,
+                BenchKind::Stt,
+                Some(stt),
+                None,
+                engine.as_ref(),
+                "",
+            ) {
+                // The STT latency cell for this thread level is the first in
+                // the range (STT runs before TTS).
+                report.cells[latency_start].http_overhead_ms =
+                    Some(report.cells[latency_start].latency_ms.mean - mean);
+            }
+        }
+        if params.want_tts {
+            let engine = load_engine(params.engine, BenchKind::Tts, models_dir, threads)?;
+            let voice_ids: Vec<String> = engine.voices().iter().map(|v| v.id.clone()).collect();
+            let voice = pick_voice(&voice_ids);
+            let first_tts_index = latency_start + usize::from(params.want_stt);
+            for (offset, tts) in fixtures.tts.iter().enumerate() {
+                let index = first_tts_index + offset;
+                if index >= latency_end {
+                    break;
+                }
+                if let Some(mean) = paired_engine_mean(
+                    params,
+                    threads,
+                    BenchKind::Tts,
+                    None,
+                    Some(tts),
+                    engine.as_ref(),
+                    &voice,
+                ) {
+                    report.cells[index].http_overhead_ms =
+                        Some(report.cells[index].latency_ms.mean - mean);
+                }
+            }
+        }
+
+        // Concurrency window cells: fresh server per cell.
+        for &concurrency in &params.concurrency {
+            if params.want_stt {
+                let stt = fixtures.stt.as_ref().expect("stt fixture loaded");
+                report.cells.push(run_concurrency_cell(
+                    params,
+                    models_dir,
+                    threads,
+                    concurrency,
+                    BenchKind::Stt,
+                    Some(stt),
+                    None,
+                )?);
+            }
+            if params.want_tts {
+                for tts in &fixtures.tts {
+                    report.cells.push(run_concurrency_cell(
+                        params,
+                        models_dir,
+                        threads,
+                        concurrency,
+                        BenchKind::Tts,
+                        None,
+                        Some(tts),
+                    )?);
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------
 
@@ -1432,9 +1999,292 @@ fn finish_named(report: &Report, requested: Option<PathBuf>) -> Result<(), Strin
     Ok(())
 }
 
-fn http_agent(timeout: Duration) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .build();
-    ureq::Agent::from(config)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cell_with(raw: Vec<RawRep>) -> Cell {
+        let spec = CellSpec {
+            backend: "sherpa",
+            kind: BenchKind::Stt,
+            mode: "engine",
+            fixture_id: "0",
+            threads: 4,
+            concurrency: 1,
+            cold_start_ms: 1.0,
+            idle_rss_mib: 1.0,
+            peak_pid: None,
+            loadavg_before: 1.0,
+            loadavg_after: 1.0,
+            stt_duration_s: 2.0,
+            tts_fixture: None,
+            throughput_elapsed_s: None,
+        };
+        build_cell(&spec, raw)
+    }
+
+    fn stt_raw(text: &str, latency_ms: f64) -> RawRep {
+        RawRep {
+            latency_ms,
+            engine_ms: Some(latency_ms),
+            transcript: Some(text.to_string()),
+            output_duration_s: None,
+            wav_bytes: Some(10),
+            failed: false,
+        }
+    }
+
+    #[test]
+    fn percentile_nearest_rank_edges() {
+        let values: Vec<f64> = (1..=20).map(f64::from).collect();
+        assert_eq!(percentile_nearest_rank(&values, 50.0), 10.0);
+        assert_eq!(percentile_nearest_rank(&values, 95.0), 19.0);
+        assert_eq!(percentile_nearest_rank(&values, 100.0), 20.0);
+        assert_eq!(percentile_nearest_rank(&values, 0.0), 1.0);
+        assert_eq!(percentile_nearest_rank(&[42.0], 95.0), 42.0);
+        assert_eq!(percentile_nearest_rank(&[], 95.0), 0.0);
+    }
+
+    #[test]
+    fn stats_mean_min_max_p50_p95() {
+        let stats = stats_from(&[30.0, 10.0, 20.0, 40.0]);
+        assert_eq!(stats.mean, 25.0);
+        assert_eq!(stats.min, 10.0);
+        assert_eq!(stats.max, 40.0);
+        assert_eq!(stats.p50, 20.0);
+        assert_eq!(stats.p95, 40.0);
+        let empty = stats_from(&[]);
+        assert_eq!(empty.mean, 0.0);
+        assert_eq!(empty.p95, 0.0);
+    }
+
+    #[test]
+    fn modal_picks_most_frequent_with_earliest_tiebreak() {
+        assert_eq!(modal_text(&["a", "b", "a", "b", "a"]).as_deref(), Some("a"));
+        assert_eq!(modal_text(&["x", "y"]).as_deref(), Some("x"));
+        assert_eq!(modal_text(&[]), None);
+    }
+
+    #[test]
+    fn stt_validity_uses_modal_transcript() {
+        let cell = cell_with(vec![
+            stt_raw("hello world", 100.0),
+            stt_raw("hello world", 120.0),
+            stt_raw("garbled", 50.0),
+            RawRep::failed(10.0, Some(10)),
+        ]);
+        assert_eq!(cell.n_valid, 2);
+        assert_eq!(cell.n_invalid, 2);
+        assert!(cell.reps[0].valid);
+        assert!(!cell.reps[2].valid);
+        assert!(!cell.reps[3].valid);
+        // rtf = latency_s / fixture duration (2 s).
+        assert_eq!(cell.reps[0].rtf, Some(0.05));
+        assert_eq!(cell.reps[0].output_transcript_chars, Some(11));
+        assert_eq!(cell.reps[0].output_duration_s, None);
+    }
+
+    #[test]
+    fn tts_validity_uses_median_duration_window() {
+        let fixture = TtsFixture {
+            id: "voxline".to_string(),
+            text: "The quick brown fox jumps over the lazy dog.".to_string(),
+            chars: 44,
+            words: 9,
+            sha256: sha256_hex(b"vox"),
+        };
+        let mut raw: Vec<RawRep> = Vec::new();
+        for duration in [2.0, 2.0, 2.0, 2.0, 5.0] {
+            raw.push(RawRep {
+                latency_ms: 100.0,
+                engine_ms: None,
+                transcript: None,
+                output_duration_s: Some(duration),
+                wav_bytes: Some(44),
+                failed: false,
+            });
+        }
+        let spec = CellSpec {
+            backend: "sherpa",
+            kind: BenchKind::Tts,
+            mode: "engine",
+            fixture_id: "voxline",
+            threads: 4,
+            concurrency: 1,
+            cold_start_ms: 1.0,
+            idle_rss_mib: 1.0,
+            peak_pid: None,
+            loadavg_before: 1.0,
+            loadavg_after: 1.0,
+            stt_duration_s: 0.0,
+            tts_fixture: Some(&fixture),
+            throughput_elapsed_s: None,
+        };
+        let cell = build_cell(&spec, raw);
+        assert_eq!(cell.n_valid, 4);
+        assert_eq!(cell.n_invalid, 1);
+        assert!(!cell.reps[4].valid);
+        assert!(cell.ttfa_ms.is_some());
+        assert!(cell.engine_ms.is_none());
+        let throughput = cell.throughput.expect("throughput");
+        // 4 valid reps * 44 chars over 0.4 s of valid latency.
+        assert!((throughput.chars_per_s.unwrap() - 440.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_u32_list_validates_entries() {
+        assert_eq!(parse_u32_list("1,2,4", "--threads").unwrap(), vec![1, 2, 4]);
+        assert_eq!(
+            parse_u32_list(" 4 , 4 ,6 ", "--threads").unwrap(),
+            vec![4, 6]
+        );
+        for bad in ["", "0", "1,x", "1,,2", "-1"] {
+            assert!(
+                parse_u32_list(bad, "--threads").is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn stt_fixture_sha_constant_is_pinned() {
+        assert_eq!(
+            STT_FIXTURE_SHA256,
+            "6bc58a4efdf20daac252b6b1502632601a71efe0308f6757dc1eda34891a7e4f"
+        );
+        assert_eq!(STT_FIXTURE_SHA256.len(), 64);
+        assert!(STT_FIXTURE_SHA256.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn sha256_hex_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn tts_fixture_parsing_computes_counts() {
+        let contents = r#"[{"id":"short","text":"Hello world.","chars":12,"words":2}]"#;
+        let fixtures = parse_tts_fixtures(contents).unwrap();
+        assert_eq!(fixtures.len(), 1);
+        assert_eq!(fixtures[0].id, "short");
+        assert_eq!(fixtures[0].chars, 12);
+        assert_eq!(fixtures[0].words, 2);
+        assert!(parse_tts_fixtures("[]").is_err());
+        assert!(parse_tts_fixtures("not json").is_err());
+    }
+
+    #[test]
+    fn utc_formatting_known_instants() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(86_400), "1970-01-02T00:00:00Z");
+        assert_eq!(format_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(compact_utc(0), "19700101T000000Z");
+    }
+
+    #[test]
+    fn loadavg_and_status_parsing() {
+        assert_eq!(parse_first_float("3.50 2.10 1.90 4/1234 5678"), Some(3.5));
+        assert_eq!(parse_first_float("{ 1.25 2.50 3.75 }"), Some(1.25));
+        let status = "Name:\toris\nVmRSS:\t  2048 kB\nVmHWM:\t 4096 kB\n";
+        assert_eq!(parse_status_kib(status, "VmRSS:"), Some(2048));
+        assert_eq!(parse_status_kib(status, "VmHWM:"), Some(4096));
+        assert_eq!(parse_status_kib(status, "VmSize:"), None);
+    }
+
+    #[test]
+    fn wav_duration_from_header() {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut buffer, spec).unwrap();
+            for _ in 0..8_000 {
+                writer.write_sample(1_000i16).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        assert_eq!(wav_duration_s(buffer.into_inner().as_slice()), Some(0.5));
+        assert_eq!(wav_duration_s(b"not a wav"), None);
+    }
+
+    #[test]
+    fn multipart_body_frames_the_wav() {
+        let body = build_multipart(b"RIFFdata", "BOUNDARY");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with("--BOUNDARY\r\n"));
+        assert!(text.contains("name=\"file\""));
+        assert!(text.contains("RIFFdata"));
+        assert!(text.ends_with("\r\n--BOUNDARY--\r\n"));
+    }
+
+    #[test]
+    fn report_json_shape_is_schema_v1() {
+        let mut cell = cell_with(vec![stt_raw("hello world", 100.0)]);
+        cell.http_overhead_ms = Some(2.5);
+        let report = Report {
+            schema_version: 1,
+            tool: ToolInfo {
+                name: "oris bench".to_string(),
+                version: "0.1.0".to_string(),
+                git_sha: "deadbeef".to_string(),
+            },
+            created_at_utc: "1970-01-01T00:00:00Z".to_string(),
+            host: HostInfo {
+                cpu_model: "test cpu".to_string(),
+                logical_cpus: 12,
+                ram_gib: 62.0,
+            },
+            fixtures: vec![FixtureInfo {
+                id: "0".to_string(),
+                sha256: STT_FIXTURE_SHA256.to_string(),
+                duration_s: 6.625,
+                sample_rate: 16_000,
+                channels: 1,
+            }],
+            run_config: RunConfig {
+                warmup_reps: 3,
+                measured_reps: 20,
+                threads_sweep: vec![1, 2, 4],
+                concurrency_sweep: vec![1, 2],
+            },
+            cells: vec![cell],
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["tool"]["name"], "oris bench");
+        assert_eq!(value["tool"]["git_sha"], "deadbeef");
+        assert!(value["host"]["cpu_model"].as_str().is_some());
+        assert_eq!(value["fixtures"][0]["duration_s"], 6.625);
+        assert_eq!(
+            value["run_config"]["threads_sweep"],
+            serde_json::json!([1, 2, 4])
+        );
+        let cell = &value["cells"][0];
+        assert_eq!(cell["backend"], "sherpa");
+        assert_eq!(
+            cell["model"]["sha256"],
+            primary_model(EngineArg::Sherpa, BenchKind::Stt).1
+        );
+        assert_eq!(cell["kind"], "stt");
+        assert_eq!(cell["mode"], "engine");
+        assert_eq!(cell["n_valid"], 1);
+        assert!(cell["latency_ms"]["p95"].as_f64().is_some());
+        assert!(cell["engine_ms"]["mean"].as_f64().is_some());
+        // Server-only fields are present as explicit nulls on engine cells,
+        // and TTS-only ttfa is null for STT.
+        assert!(cell["ttfa_ms"].is_null());
+        assert_eq!(cell["http_overhead_ms"], 2.5);
+        assert!(cell["throughput"]["req_per_s"].as_f64().is_some());
+        let rep = &cell["reps"][0];
+        assert_eq!(rep["i"], 1);
+        assert_eq!(rep["valid"], true);
+        assert_eq!(rep["output_transcript_chars"], 11);
+    }
 }
