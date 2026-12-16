@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bzip2 = "0.5"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2"
+ureq = { version = "3", features = ["rustls"] }

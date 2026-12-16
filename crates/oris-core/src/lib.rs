@@ -1,5 +1,11 @@
 //! Shared core types for Oris: the engine trait, audio types, and the
 //! model registry.
-//!
-//! This crate is a stub for now; the engine trait and registry land in a
-//! later work item.
+
+pub mod engine;
+pub mod models;
+
+pub use engine::{
+    Audio16kMono, Engine, EngineError, EngineInfo, SynthAudio, SynthOpts, TranscribeOpts,
+    Transcript, VoiceInfo,
+};
+pub use models::{ModelError, ModelFile, ModelInfo, ModelKind};
