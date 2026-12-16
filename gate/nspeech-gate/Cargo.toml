@@ -1,0 +1,18 @@
+[package]
+name = "nspeech-gate"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# W0.4 gate scratch crate (issue 163): consumes Dropbox NSpeech as a pinned
+# git dependency exactly as oris-nspeech will, default features only
+# (fbgemm-bf16; no audio/cpal). Examples are verbatim copies of the upstream
+# examples at the pinned rev; see ../../../GATE.md.
+
+[dependencies]
+speech = { git = "https://github.com/dropbox/nspeech", rev = "ffce1c15389e25df6de0bba7417643271979b8bd", package = "speech" }
+anyhow = "1"
+hound = "3.5"
+serde_json = "1"
+candle-core = { git = "https://github.com/jacobgorm/candle", branch = "windows" }

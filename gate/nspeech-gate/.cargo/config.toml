@@ -1,0 +1,3 @@
+# VVPS is Zen 2 (AVX2 only): neutralise upstream icelake-server/AVX-512 flags.
+[build]
+rustflags = ["-C", "target-cpu=native"]
