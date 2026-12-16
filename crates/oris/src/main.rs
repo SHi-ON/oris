@@ -25,7 +25,7 @@ enum Command {
     /// List, download, and locate speech models.
     Models(models::ModelsArgs),
     /// Benchmark speech engines and the HTTP server.
-    Bench,
+    Bench(bench::BenchArgs),
 }
 
 fn main() {
@@ -58,8 +58,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Some(Command::Bench) => {
-            println!("oris bench: not yet implemented");
+        Some(Command::Bench(args)) => {
+            if let Err(e) = bench::run(args, models_dir) {
+                eprintln!("oris bench: {e}");
+                std::process::exit(1);
+            }
         }
         None => {
             let _ = Cli::command().print_help();

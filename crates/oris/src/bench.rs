@@ -138,6 +138,21 @@ struct BenchParams {
     port: u16,
 }
 
+pub fn run(args: BenchArgs, models_dir: Option<PathBuf>) -> Result<(), String> {
+    let models_dir = resolve_models_dir(models_dir);
+    let (report, out) = match args.command {
+        BenchCommand::Engine(args) => {
+            let params = params_from(args.common, &args.threads, Vec::new(), 0, 0)?;
+            let out = params.out.clone();
+            (run_engine(&params, &models_dir)?, out)
+        }
+        BenchCommand::Server(_) => {
+            return Err("bench server mode is not implemented yet".to_string());
+        }
+    };
+    finish_named(&report, out)
+}
+
 fn params_from(
     common: CommonBenchArgs,
     threads: &str,
@@ -1125,6 +1140,214 @@ fn build_cell(spec: &CellSpec<'_>, raw: Vec<RawRep>) -> Cell {
         throughput,
         reps,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Engine mode
+// ---------------------------------------------------------------------------
+
+fn load_engine(
+    engine: EngineArg,
+    kind: BenchKind,
+    models_dir: &Path,
+    threads: u32,
+) -> Result<Box<dyn Engine>, String> {
+    let threads =
+        i32::try_from(threads).map_err(|_| format!("--threads {threads} is too large"))?;
+    match engine {
+        EngineArg::Sherpa => {
+            #[cfg(feature = "sherpa")]
+            {
+                let loaded = match kind {
+                    BenchKind::Stt => oris_sherpa::SherpaEngine::load_stt(models_dir, threads),
+                    BenchKind::Tts => oris_sherpa::SherpaEngine::load_tts(models_dir, threads),
+                };
+                loaded
+                    .map(|e| Box::new(e) as Box<dyn Engine>)
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(not(feature = "sherpa"))]
+            {
+                let _ = (kind, models_dir, threads);
+                Err("engine `sherpa` is not available in this build; \
+                     rebuild with default features (`cargo build --release`)"
+                    .to_string())
+            }
+        }
+        EngineArg::Nspeech => {
+            #[cfg(feature = "nspeech")]
+            {
+                // NspeechEngine::load builds both halves; rayon's pool is
+                // sized once per process from the first load's threads.
+                oris_nspeech::NspeechEngine::load(models_dir, threads)
+                    .map(|e| Box::new(e) as Box<dyn Engine>)
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(not(feature = "nspeech"))]
+            {
+                let _ = (kind, models_dir, threads);
+                Err("engine `nspeech` requires the `nspeech` Cargo feature; \
+                     rebuild with `--features nspeech` \
+                     (`cargo build --release --features nspeech`)"
+                    .to_string())
+            }
+        }
+    }
+}
+
+fn pick_voice(ids: &[String]) -> String {
+    for preferred in ["af_bella", "af_heart", "af"] {
+        if ids.iter().any(|id| id == preferred) {
+            return preferred.to_string();
+        }
+    }
+    ids.first().cloned().unwrap_or_default()
+}
+
+fn engine_once(
+    engine: &dyn Engine,
+    kind: BenchKind,
+    stt: Option<&SttFixture>,
+    tts: Option<&TtsFixture>,
+    voice: &str,
+) -> RawRep {
+    let start = Instant::now();
+    match kind {
+        BenchKind::Stt => {
+            let fixture = stt.expect("stt fixture");
+            match engine.transcribe(&fixture.audio, &TranscribeOpts::default()) {
+                Ok(transcript) => RawRep {
+                    latency_ms: elapsed_ms(start),
+                    engine_ms: Some(transcript.engine_ms as f64),
+                    transcript: Some(transcript.text),
+                    output_duration_s: None,
+                    wav_bytes: Some(fixture.bytes.len()),
+                    failed: false,
+                },
+                Err(_) => RawRep::failed(elapsed_ms(start), Some(fixture.bytes.len())),
+            }
+        }
+        BenchKind::Tts => {
+            let fixture = tts.expect("tts fixture");
+            match engine.synthesize(&fixture.text, voice, &SynthOpts::default()) {
+                Ok(audio) => {
+                    let duration_s = if audio.sample_rate > 0 {
+                        audio.samples.len() as f64 / f64::from(audio.sample_rate)
+                    } else {
+                        0.0
+                    };
+                    RawRep {
+                        latency_ms: elapsed_ms(start),
+                        engine_ms: None,
+                        transcript: None,
+                        output_duration_s: Some(duration_s),
+                        // 16-bit mono WAV body size (44-byte header + samples).
+                        wav_bytes: Some(44 + audio.samples.len() * 2),
+                        failed: false,
+                    }
+                }
+                Err(_) => RawRep::failed(elapsed_ms(start), None),
+            }
+        }
+    }
+}
+
+fn run_engine_reps(
+    engine: &dyn Engine,
+    kind: BenchKind,
+    stt: Option<&SttFixture>,
+    tts: Option<&TtsFixture>,
+    voice: &str,
+    warmup: u32,
+    reps: u32,
+) -> Vec<RawRep> {
+    for _ in 0..warmup {
+        let _ = engine_once(engine, kind, stt, tts, voice);
+    }
+    (0..reps)
+        .map(|_| engine_once(engine, kind, stt, tts, voice))
+        .collect()
+}
+
+fn engine_cell(
+    params: &BenchParams,
+    models_dir: &Path,
+    threads: u32,
+    kind: BenchKind,
+    stt: Option<&SttFixture>,
+    tts: Option<&TtsFixture>,
+) -> Result<Cell, String> {
+    let backend = backend_name(params.engine);
+    let loadavg_before = read_loadavg1();
+    let start = Instant::now();
+    let engine = load_engine(params.engine, kind, models_dir, threads)?;
+    let cold_start_ms = elapsed_ms(start);
+    let (idle_rss_mib, _) = rss_mib_for_pid(None);
+    let voice_ids: Vec<String> = engine.voices().iter().map(|v| v.id.clone()).collect();
+    let voice = pick_voice(&voice_ids);
+    let raw = run_engine_reps(
+        engine.as_ref(),
+        kind,
+        stt,
+        tts,
+        &voice,
+        params.warmup,
+        params.reps,
+    );
+    let loadavg_after = read_loadavg1();
+    let spec = CellSpec {
+        backend,
+        kind,
+        mode: "engine",
+        fixture_id: match kind {
+            BenchKind::Stt => stt.expect("stt fixture").id.as_str(),
+            BenchKind::Tts => tts.expect("tts fixture").id.as_str(),
+        },
+        threads,
+        concurrency: 1,
+        cold_start_ms,
+        idle_rss_mib,
+        peak_pid: None,
+        loadavg_before,
+        loadavg_after,
+        stt_duration_s: stt.map_or(0.0, |f| f.duration_s),
+        tts_fixture: tts,
+        throughput_elapsed_s: None,
+    };
+    let cell = build_cell(&spec, raw);
+    drop(engine);
+    Ok(cell)
+}
+
+fn run_engine(params: &BenchParams, models_dir: &Path) -> Result<Report, String> {
+    let fixtures = load_fixtures(params, models_dir)?;
+    let mut report = new_report(params, &fixtures);
+    for &threads in &params.threads {
+        if params.want_stt {
+            let stt = fixtures.stt.as_ref().expect("stt fixture loaded");
+            report.cells.push(engine_cell(
+                params,
+                models_dir,
+                threads,
+                BenchKind::Stt,
+                Some(stt),
+                None,
+            )?);
+        }
+        if params.want_tts {
+            for tts in &fixtures.tts {
+                report.cells.push(engine_cell(
+                    params,
+                    models_dir,
+                    threads,
+                    BenchKind::Tts,
+                    None,
+                    Some(tts),
+                )?);
+            }
+        }
+    }
+    Ok(report)
 }
 
 // ---------------------------------------------------------------------------
