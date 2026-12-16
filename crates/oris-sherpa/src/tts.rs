@@ -210,6 +210,7 @@ fn resolve_kokoro(models_dir: &Path) -> Result<(PathBuf, PathBuf), EngineError> 
     let mut candidates: Vec<PathBuf> = vec![models_dir.to_path_buf()];
     candidates.extend(KOKORO_DIR_CANDIDATES.iter().map(|d| models_dir.join(d)));
 
+    let mut lexicon_error: Option<EngineError> = None;
     for dir in &candidates {
         if !KOKORO_FILES.iter().all(|f| dir.join(f).is_file()) {
             continue;
@@ -223,13 +224,21 @@ fn resolve_kokoro(models_dir: &Path) -> Result<(PathBuf, PathBuf), EngineError> 
         if let Some(lexicon) = lexicon_candidates.iter().find(|p| p.is_file()) {
             return Ok((dir.clone(), lexicon.clone()));
         }
-        return Err(EngineError::Model(format!(
-            "Kokoro model found at {} but lexicon {LEXICON_FILE} is missing \
-             (expected inside the Kokoro dir or at {}); \
-             run `oris models download sherpa-lexicon-en-us`",
-            dir.display(),
-            models_dir.display()
-        )));
+        // A later candidate may still have its lexicon alongside it:
+        // record this miss and keep looking.
+        if lexicon_error.is_none() {
+            lexicon_error = Some(EngineError::Model(format!(
+                "Kokoro model found at {} but lexicon {LEXICON_FILE} is missing \
+                 (expected inside the Kokoro dir or at {}); \
+                 run `oris models download sherpa-lexicon-en-us`",
+                dir.display(),
+                models_dir.display()
+            )));
+        }
+    }
+
+    if let Some(err) = lexicon_error {
+        return Err(err);
     }
 
     Err(EngineError::Model(format!(
@@ -291,6 +300,55 @@ fn voice_id_to_sid(voice: &str, num_speakers: i32) -> Result<i32, EngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_kokoro_skips_dir_without_lexicon_to_later_candidate() {
+        let root = std::env::temp_dir().join(format!("oris-tts-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write_kokoro = |dir: &Path, with_lexicon: bool| {
+            std::fs::create_dir_all(dir).unwrap();
+            for f in KOKORO_FILES {
+                std::fs::write(dir.join(f), b"x").unwrap();
+            }
+            if with_lexicon {
+                std::fs::write(dir.join(LEXICON_FILE), b"x").unwrap();
+            }
+        };
+        // First candidate with model files has no lexicon anywhere;
+        // a later candidate carries its own lexicon and must win.
+        write_kokoro(&root.join("sherpa-kokoro-int8-en"), false);
+        write_kokoro(&root.join("kokoro-int8-en-v0_19"), true);
+        let (dir, lexicon) = resolve_kokoro(&root).expect("later candidate with lexicon resolves");
+        assert_eq!(dir, root.join("kokoro-int8-en-v0_19"));
+        assert_eq!(
+            lexicon,
+            root.join("kokoro-int8-en-v0_19").join(LEXICON_FILE)
+        );
+
+        // With no lexicon beside any candidate, the recorded
+        // missing-lexicon error (not the generic no-model one) wins.
+        let root2 = std::env::temp_dir().join(format!("oris-tts-resolve2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root2);
+        write_kokoro(&root2.join("kokoro-int8-en-v0_19"), false);
+        let Err(err) = resolve_kokoro(&root2) else {
+            panic!("missing lexicon must fail");
+        };
+        match err {
+            EngineError::Model(msg) => {
+                assert!(
+                    msg.contains("lexicon"),
+                    "missing-lexicon error expected: {msg}"
+                );
+                assert!(
+                    msg.contains("sherpa-lexicon-en-us"),
+                    "download hint expected: {msg}"
+                );
+            }
+            other => panic!("expected Model error, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
 
     #[test]
     fn load_missing_models_errors_with_layout_hint() {
