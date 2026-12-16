@@ -1,9 +1,10 @@
 //! HTTP server (`oris serve`): axum router over a shared [`Engine`].
 //!
 //! All engine calls run on `tokio::task::spawn_blocking` (engines are
-//! blocking). The STT route enforces the 16 kHz mono WAV contract here,
-//! in the HTTP layer, and rejects anything else with 400 naming the
-//! actual rate/channels.
+//! blocking), as do WAV decode/encode and the startup engine load.
+//! The STT route enforces the 16 kHz mono WAV contract here, in the
+//! HTTP layer, and rejects anything else with 400 naming the actual
+//! rate/channels.
 
 use std::io::Cursor;
 use std::net::IpAddr;
@@ -102,6 +103,23 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: message.into(),
         }
+    }
+
+    fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: message.into(),
+        }
+    }
+}
+
+/// Map a multipart parse/read error to its HTTP status: body-limit
+/// failures are 413, everything else is a malformed 400.
+fn multipart_error(err: axum::extract::multipart::MultipartError) -> ApiError {
+    if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::payload_too_large(err.body_text())
+    } else {
+        ApiError::bad_request(err.body_text())
     }
 }
 
@@ -226,31 +244,39 @@ async fn transcriptions(
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
     let mut file_bytes: Option<Vec<u8>> = None;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("invalid multipart body: {e}")))?
-    {
-        if field.name() == Some("file") {
-            file_bytes = Some(
-                field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::bad_request(format!("reading uploaded file: {e}")))?
-                    .to_vec(),
-            );
+    let mut language: Option<String> = None;
+    while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
+        let name = field.name().map(str::to_string);
+        match name.as_deref() {
+            Some("file") => {
+                file_bytes = Some(field.bytes().await.map_err(multipart_error)?.to_vec());
+            }
+            Some("language") => {
+                language = Some(field.text().await.map_err(multipart_error)?);
+            }
+            Some(other) => {
+                return Err(ApiError::bad_request(format!(
+                    "unknown multipart field `{other}`: expected `file` and `language`"
+                )));
+            }
+            None => {
+                return Err(ApiError::bad_request("multipart field without a name"));
+            }
         }
     }
     let bytes =
         file_bytes.ok_or_else(|| ApiError::bad_request("missing multipart `file` field"))?;
-    let audio = decode_wav(&bytes)?;
+    let decoded = tokio::task::spawn_blocking(move || decode_wav(&bytes))
+        .await
+        .map_err(|e| ApiError::internal(format!("decode task failed: {e}")))?;
+    let audio = decoded?;
 
     let engine = state.engine.clone();
-    let transcript =
-        tokio::task::spawn_blocking(move || engine.transcribe(&audio, &TranscribeOpts::default()))
-            .await
-            .map_err(|e| ApiError::internal(format!("transcription task failed: {e}")))?
-            .map_err(ApiError::from)?;
+    let opts = TranscribeOpts { language };
+    let transcript = tokio::task::spawn_blocking(move || engine.transcribe(&audio, &opts))
+        .await
+        .map_err(|e| ApiError::internal(format!("transcription task failed: {e}")))?
+        .map_err(ApiError::from)?;
     Ok(Json(json!({ "text": transcript.text })))
 }
 
@@ -337,7 +363,12 @@ async fn speech(
         }
         Ok(([(header::CONTENT_TYPE, "audio/L16")], bytes).into_response())
     } else {
-        let bytes = encode_wav(&audio.samples, audio.sample_rate)?;
+        let samples = audio.samples;
+        let sample_rate = audio.sample_rate;
+        let encoded = tokio::task::spawn_blocking(move || encode_wav(&samples, sample_rate))
+            .await
+            .map_err(|e| ApiError::internal(format!("WAV encode task failed: {e}")))?;
+        let bytes = encoded?;
         Ok(([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response())
     }
 }
@@ -362,10 +393,14 @@ fn is_loopback_host(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn load_engine(args: &ServeArgs, models_dir: &std::path::Path) -> Result<Arc<dyn Engine>, String> {
-    let threads = i32::try_from(args.threads)
-        .map_err(|_| format!("--threads {} is too large", args.threads))?;
-    match args.engine {
+fn load_engine(
+    engine_arg: EngineArg,
+    threads: u32,
+    models_dir: &std::path::Path,
+) -> Result<Arc<dyn Engine>, String> {
+    let threads =
+        i32::try_from(threads).map_err(|_| format!("--threads {threads} is too large"))?;
+    match engine_arg {
         EngineArg::Sherpa => {
             #[cfg(feature = "sherpa")]
             {
@@ -400,9 +435,10 @@ fn load_engine(args: &ServeArgs, models_dir: &std::path::Path) -> Result<Arc<dyn
     }
 }
 
-/// Load the chosen engine, bind, and serve until Ctrl-C (graceful
-/// shutdown). The engine loads before binding and the ready flag is set
-/// only after a successful load.
+/// Load the chosen engine (on a blocking task), bind, and serve
+/// until a shutdown signal (graceful shutdown). The engine loads
+/// before binding and the ready flag is set only after a successful
+/// load.
 pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), String> {
     if args.threads == 0 {
         return Err("--threads must be positive, got 0".to_string());
@@ -432,7 +468,12 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
         models_dir.display(),
         args.threads
     );
-    let engine = load_engine(&args, &models_dir)?;
+    let engine_kind = args.engine;
+    let thread_count = args.threads;
+    let engine =
+        tokio::task::spawn_blocking(move || load_engine(engine_kind, thread_count, &models_dir))
+            .await
+            .map_err(|e| format!("engine load task failed: {e}"))??;
 
     let ready = Arc::new(AtomicBool::new(false));
     let mut state = AppState::new(engine, Arc::clone(&ready));
@@ -447,12 +488,38 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
 
     axum::serve(listener, build_router(state))
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            shutdown_signal().await;
             ready.store(false, Ordering::SeqCst);
-            eprintln!("oris serve: ctrl-C received, shutting down");
+            eprintln!("oris serve: shutdown signal received, shutting down");
         })
         .await
         .map_err(|e| format!("serving: {e}"))
+}
+
+/// Resolve on Ctrl-C, and on SIGTERM where the platform has it.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(sigterm) => sigterm,
+                Err(e) => {
+                    eprintln!("oris serve: cannot install SIGTERM handler ({e}); Ctrl-C only");
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                let _ = result;
+            }
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
@@ -463,8 +530,9 @@ mod tests {
     use oris_core::{EngineInfo, SynthAudio, Transcript, VoiceInfo};
     use tower::ServiceExt;
 
-    /// Fixed stub: transcribe echoes a fixed text, synthesize returns
-    /// 0.1 s at 24 kHz; unknown voices get `UnknownVoice`.
+    /// Fixed stub: transcribe echoes a fixed text (plus the language
+    /// from `TranscribeOpts`, when one was forwarded), synthesize
+    /// returns 0.1 s at 24 kHz; unknown voices get `UnknownVoice`.
     struct StubEngine;
 
     impl Engine for StubEngine {
@@ -493,12 +561,13 @@ mod tests {
         fn transcribe(
             &self,
             _audio: &Audio16kMono,
-            _opts: &TranscribeOpts,
+            opts: &TranscribeOpts,
         ) -> Result<Transcript, EngineError> {
-            Ok(Transcript {
-                text: "hello from stub".into(),
-                engine_ms: 1,
-            })
+            let text = match &opts.language {
+                Some(language) => format!("hello from stub ({language})"),
+                None => "hello from stub".to_string(),
+            };
+            Ok(Transcript { text, engine_ms: 1 })
         }
         fn synthesize(
             &self,
@@ -556,6 +625,41 @@ mod tests {
             w.finalize().unwrap();
         }
         buffer.into_inner()
+    }
+
+    fn multipart_wav_with_fields(wav: &[u8], fields: &[(&str, &str)]) -> (String, Vec<u8>) {
+        let boundary = "ORIS_TEST_BOUNDARY";
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"test.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(wav);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        (boundary.to_string(), body)
+    }
+
+    fn transcribe_request(boundary: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/audio/transcriptions")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
     }
 
     fn multipart_wav(wav: &[u8]) -> (String, Vec<u8>) {
@@ -679,6 +783,47 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&resp).unwrap();
         assert_eq!(v["text"], "hello from stub");
+    }
+
+    #[tokio::test]
+    async fn transcribe_forwards_language_field() {
+        let (boundary, body) =
+            multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("language", "en")]);
+        let (status, _, resp) = send(router(true), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(
+            v["text"], "hello from stub (en)",
+            "the multipart language field must reach TranscribeOpts"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcribe_unknown_multipart_field_rejected_400() {
+        let (boundary, body) =
+            multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("model", "whisper-tiny")]);
+        let (status, _, resp) = send(router(true), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("unknown multipart field `model`"),
+            "message must name the unknown field: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcribe_oversize_multipart_413() {
+        let wav = vec![0u8; MAX_BODY_BYTES + 1];
+        let (boundary, body) = multipart_wav_with_fields(&wav, &[]);
+        let (status, _, resp) = send(router(true), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        let msg = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.to_ascii_lowercase().contains("too large"),
+            "413 message should say the payload is too large: {msg}"
+        );
     }
 
     #[tokio::test]
