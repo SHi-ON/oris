@@ -15,5 +15,6 @@ nspeech = ["dep:oris-nspeech", "oris-nspeech/nspeech"]
 
 [dependencies]
 clap.workspace = true
+oris-core = { path = "../oris-core" }
 oris-sherpa = { workspace = true, optional = true }
 oris-nspeech = { workspace = true, optional = true }

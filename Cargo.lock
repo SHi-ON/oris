@@ -810,6 +810,7 @@ name = "oris"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "oris-core",
  "oris-nspeech",
  "oris-sherpa",
 ]
