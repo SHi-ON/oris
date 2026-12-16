@@ -2070,8 +2070,10 @@ dependencies = [
  "oris-sherpa",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tower",
+ "ureq 3.6.0",
 ]
 
 [[package]]

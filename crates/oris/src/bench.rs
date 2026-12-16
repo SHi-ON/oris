@@ -1,0 +1,766 @@
+//! `oris bench`: in-process engine benchmark and loopback server benchmark.
+//!
+//! Both modes share one timing core: sequential cells (fresh engine load or
+//! fresh spawned `oris serve` child per cell, discarded warmups, measured
+//! reps) feed the same cell finalisation (modal/median validity, nearest-rank
+//! aggregates, RTF, throughput) and the same schema-v1 JSON report plus
+//! human table. Server mode additionally runs paired in-process engine cells
+//! (same fixtures/threads, unreported as cells) so `http_overhead_ms` is the
+//! server-minus-engine latency difference, never merged into engine numbers,
+//! and concurrency window cells (fixed pool of HTTP client threads over a
+//! wall-clock window).
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::Cursor;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clap::{Args, Subcommand, ValueEnum};
+use oris_core::{
+    Audio16kMono, Engine, SynthOpts, TranscribeOpts,
+    models::{self, hash_file},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::serve::EngineArg;
+
+/// SHA-256 of the pinned STT fixture (`benches/fixtures/stt/0.wav`, see
+/// `benches/fixtures/stt/PROVENANCE.md`). The file is fetched at bench time,
+/// never committed.
+pub const STT_FIXTURE_SHA256: &str =
+    "6bc58a4efdf20daac252b6b1502632601a71efe0308f6757dc1eda34891a7e4f";
+const STT_TARBALL_INNER: &str = "sherpa-onnx-whisper-tiny.en/test_wavs/0.wav";
+const HOST_POLLUTED_LOAD1: f64 = 6.0;
+const CHILD_READY_TIMEOUT: Duration = Duration::from_secs(300);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KindArg {
+    Stt,
+    Tts,
+    Both,
+}
+
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    #[command(subcommand)]
+    pub command: BenchCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BenchCommand {
+    /// In-process benchmark: fresh engine per cell, no HTTP.
+    Engine(EngineBenchArgs),
+    /// Loopback HTTP benchmark against a spawned `oris serve` child.
+    Server(ServerBenchArgs),
+}
+
+#[derive(Debug, Args)]
+struct CommonBenchArgs {
+    /// Inference backend.
+    #[arg(long, value_enum, default_value_t = EngineArg::Sherpa)]
+    engine: EngineArg,
+    /// Which directions to measure.
+    #[arg(long, value_enum, default_value_t = KindArg::Both)]
+    kind: KindArg,
+    /// Measured reps per cell (after warmups).
+    #[arg(long, default_value_t = 20)]
+    reps: u32,
+    /// Discarded warmup reps per cell.
+    #[arg(long, default_value_t = 3)]
+    warmup: u32,
+    /// Fixtures directory (STT wav under `stt/`, TTS texts in `tts.json`).
+    #[arg(long, default_value = "benches/fixtures")]
+    fixtures_dir: PathBuf,
+    /// JSON report path (default: `oris-bench-<UTC>.json` in the cwd).
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct EngineBenchArgs {
+    #[command(flatten)]
+    common: CommonBenchArgs,
+    /// Engine thread counts, comma-separated.
+    #[arg(long, default_value = "1,2,4,6,12")]
+    threads: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ServerBenchArgs {
+    #[command(flatten)]
+    common: CommonBenchArgs,
+    /// Server engine thread count(s), comma-separated.
+    #[arg(long, default_value = "4")]
+    threads: String,
+    /// Client concurrency levels for the window cells, comma-separated.
+    #[arg(long, default_value = "1,2,4,6")]
+    concurrency: String,
+    /// Duration of each concurrency window, in seconds.
+    #[arg(long, default_value_t = 30)]
+    window_secs: u64,
+    /// Port for the spawned `oris serve` child.
+    #[arg(long, default_value_t = 18080)]
+    port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchKind {
+    Stt,
+    Tts,
+}
+
+impl BenchKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            BenchKind::Stt => "stt",
+            BenchKind::Tts => "tts",
+        }
+    }
+}
+
+struct BenchParams {
+    engine: EngineArg,
+    want_stt: bool,
+    want_tts: bool,
+    threads: Vec<u32>,
+    reps: u32,
+    warmup: u32,
+    fixtures_dir: PathBuf,
+    out: Option<PathBuf>,
+    concurrency: Vec<u32>,
+    window_secs: u64,
+    port: u16,
+}
+
+fn params_from(
+    common: CommonBenchArgs,
+    threads: &str,
+    concurrency: Vec<u32>,
+    window_secs: u64,
+    port: u16,
+) -> Result<BenchParams, String> {
+    if common.reps == 0 {
+        return Err("--reps must be positive, got 0".to_string());
+    }
+    if window_secs == 0 && !concurrency.is_empty() {
+        return Err("--window-secs must be positive, got 0".to_string());
+    }
+    Ok(BenchParams {
+        engine: common.engine,
+        want_stt: common.kind != KindArg::Tts,
+        want_tts: common.kind != KindArg::Stt,
+        threads: parse_u32_list(threads, "--threads")?,
+        reps: common.reps,
+        warmup: common.warmup,
+        fixtures_dir: common.fixtures_dir,
+        out: common.out,
+        concurrency,
+        window_secs,
+        port,
+    })
+}
+
+fn resolve_models_dir(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    if let Some(dir) = std::env::var_os("ORIS_MODELS_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from("./models")
+}
+
+fn parse_u32_list(input: &str, flag: &str) -> Result<Vec<u32>, String> {
+    let mut out: Vec<u32> = Vec::new();
+    for part in input.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(format!(
+                "{flag} has an empty entry in {input:?}; expected e.g. \"1,2,4\""
+            ));
+        }
+        let value: u32 = part
+            .parse()
+            .map_err(|_| format!("{flag} entry {part:?} is not a positive integer"))?;
+        if value == 0 {
+            return Err(format!("{flag} entries must be positive, got 0"));
+        }
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("{flag} must list at least one value"));
+    }
+    Ok(out)
+}
+
+fn backend_name(engine: EngineArg) -> &'static str {
+    match engine {
+        EngineArg::Sherpa => "sherpa",
+        EngineArg::Nspeech => "nspeech",
+    }
+}
+
+/// Registry (name, sha256) of the primary model file for a backend/kind
+/// cell: the registry artifact sha for the corresponding entry.
+fn primary_model(engine: EngineArg, kind: BenchKind) -> (&'static str, &'static str) {
+    let name = match (engine, kind) {
+        (EngineArg::Sherpa, BenchKind::Stt) => "sherpa-whisper-tiny-en",
+        (EngineArg::Sherpa, BenchKind::Tts) => "sherpa-kokoro-int8-en",
+        (EngineArg::Nspeech, BenchKind::Stt) => "nspeech-moonshine",
+        (EngineArg::Nspeech, BenchKind::Tts) => "nspeech-kokoro",
+    };
+    let sha256 = models::find(name).map_or("", |info| info.sha256);
+    (name, sha256)
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+struct SttFixture {
+    id: String,
+    bytes: Vec<u8>,
+    audio: Audio16kMono,
+    duration_s: f64,
+    sha256: String,
+}
+
+struct TtsFixture {
+    id: String,
+    text: String,
+    chars: usize,
+    words: usize,
+    sha256: String,
+}
+
+struct Fixtures {
+    stt: Option<SttFixture>,
+    tts: Vec<TtsFixture>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn load_fixtures(params: &BenchParams, models_dir: &Path) -> Result<Fixtures, String> {
+    let stt = if params.want_stt {
+        let path = ensure_stt_fixture(&params.fixtures_dir, models_dir)?;
+        Some(load_stt_fixture(&path)?)
+    } else {
+        None
+    };
+    let tts = if params.want_tts {
+        load_tts_fixtures(&params.fixtures_dir.join("tts.json"))?
+    } else {
+        Vec::new()
+    };
+    Ok(Fixtures { stt, tts })
+}
+
+fn fixture_infos(fixtures: &Fixtures) -> Vec<FixtureInfo> {
+    let mut infos = Vec::new();
+    if let Some(stt) = &fixtures.stt {
+        infos.push(FixtureInfo {
+            id: stt.id.clone(),
+            sha256: stt.sha256.clone(),
+            duration_s: stt.duration_s,
+            sample_rate: 16_000,
+            channels: 1,
+        });
+    }
+    for tts in &fixtures.tts {
+        infos.push(FixtureInfo {
+            id: tts.id.clone(),
+            sha256: tts.sha256.clone(),
+            duration_s: 0.0,
+            sample_rate: 0,
+            channels: 0,
+        });
+    }
+    infos
+}
+
+fn load_stt_fixture(path: &Path) -> Result<SttFixture, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("reading STT fixture {}: {e}", path.display()))?;
+    let mut reader = hound::WavReader::new(Cursor::new(&bytes))
+        .map_err(|e| format!("decoding STT fixture {}: {e}", path.display()))?;
+    let spec = reader.spec();
+    if spec.sample_rate != 16_000 || spec.channels != 1 {
+        return Err(format!(
+            "STT fixture {} must be 16000 Hz mono, got {} Hz, {} channel(s)",
+            path.display(),
+            spec.sample_rate,
+            spec.channels
+        ));
+    }
+    if spec.sample_format != hound::SampleFormat::Int || spec.bits_per_sample != 16 {
+        return Err(format!(
+            "STT fixture {} must be 16-bit integer WAV, got {:?} {}-bit",
+            path.display(),
+            spec.sample_format,
+            spec.bits_per_sample
+        ));
+    }
+    let samples: Vec<f32> = reader
+        .samples::<i16>()
+        .map(|s| s.map(|v| f32::from(v) / 32_768.0))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("reading STT fixture samples: {e}"))?;
+    if samples.is_empty() {
+        return Err(format!(
+            "STT fixture {} contains no samples",
+            path.display()
+        ));
+    }
+    let duration_s = samples.len() as f64 / f64::from(spec.sample_rate);
+    let sha256 =
+        hash_file(path).map_err(|e| format!("hashing STT fixture {}: {e}", path.display()))?;
+    Ok(SttFixture {
+        id: "0".to_string(),
+        bytes,
+        audio: Audio16kMono { samples },
+        duration_s,
+        sha256,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTtsFixture {
+    id: String,
+    text: String,
+}
+
+fn parse_tts_fixtures(contents: &str) -> Result<Vec<TtsFixture>, String> {
+    let raw: Vec<RawTtsFixture> =
+        serde_json::from_str(contents).map_err(|e| format!("parsing tts.json: {e}"))?;
+    if raw.is_empty() {
+        return Err("tts.json lists no fixtures".to_string());
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        if entry.text.trim().is_empty() {
+            return Err(format!("tts fixture {:?} has empty text", entry.id));
+        }
+        if !seen.insert(entry.id.clone()) {
+            return Err(format!("duplicate tts fixture id {:?}", entry.id));
+        }
+        out.push(TtsFixture {
+            chars: entry.text.chars().count(),
+            words: entry.text.split_whitespace().count(),
+            sha256: sha256_hex(entry.text.as_bytes()),
+            id: entry.id,
+            text: entry.text,
+        });
+    }
+    Ok(out)
+}
+
+fn load_tts_fixtures(path: &Path) -> Result<Vec<TtsFixture>, String> {
+    let contents = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "reading TTS fixtures {}: {e} (run from the repo root or pass --fixtures-dir)",
+            path.display()
+        )
+    })?;
+    parse_tts_fixtures(&contents)
+}
+
+/// Ensure `fixtures_dir/stt/0.wav` exists with the pinned sha256, fetching it
+/// from the first source that yields a matching file:
+///
+/// 1. the same inner path under the resolved `--models-dir`,
+/// 2. extraction from a locally cached registry tarball under `--models-dir`,
+/// 3. download of the registry tarball (sha-verified) and extraction.
+fn ensure_stt_fixture(fixtures_dir: &Path, models_dir: &Path) -> Result<PathBuf, String> {
+    let dest = fixtures_dir.join("stt").join("0.wav");
+    if dest.is_file() {
+        let actual = hash_file(&dest).map_err(|e| e.to_string())?;
+        if actual == STT_FIXTURE_SHA256 {
+            return Ok(dest);
+        }
+        return Err(format!(
+            "STT fixture {} has sha256 {actual}, expected {STT_FIXTURE_SHA256}; \
+             refusing to use it (see benches/fixtures/stt/PROVENANCE.md)",
+            dest.display()
+        ));
+    }
+    fs::create_dir_all(dest.parent().expect("stt fixture parent"))
+        .map_err(|e| format!("creating {}: {e}", dest.parent().unwrap().display()))?;
+
+    let mut notes: Vec<String> = Vec::new();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(models_dir.join("sherpa-onnx-whisper-tiny.en/test_wavs/0.wav"));
+    candidates.push(models_dir.join("sherpa-whisper-tiny-en/test_wavs/0.wav"));
+
+    for candidate in &candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        match copy_verified(candidate, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) => notes.push(e),
+        }
+    }
+
+    for tarball_name in [
+        "sherpa-onnx-whisper-tiny.en.tar.bz2",
+        "sherpa-whisper-tiny-en.tar.bz2",
+    ] {
+        let tarball = models_dir.join(tarball_name);
+        if !tarball.is_file() {
+            continue;
+        }
+        match extract_fixture_from_tarball(&tarball, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) => notes.push(e),
+        }
+    }
+
+    match download_fixture_tarball(&dest) {
+        Ok(()) => Ok(dest),
+        Err(e) => {
+            notes.push(e);
+            Err(format!(
+                "could not obtain the STT fixture (expected sha256 {STT_FIXTURE_SHA256} \
+                 at {}); tried: {}; see benches/fixtures/stt/PROVENANCE.md for the \
+                 manual fetch commands",
+                dest.display(),
+                notes.join("; ")
+            ))
+        }
+    }
+}
+
+fn copy_verified(source: &Path, dest: &Path) -> Result<(), String> {
+    let actual = hash_file(source).map_err(|e| format!("hashing {}: {e}", source.display()))?;
+    if actual != STT_FIXTURE_SHA256 {
+        return Err(format!(
+            "source {} has sha256 {actual}, expected {STT_FIXTURE_SHA256}",
+            source.display()
+        ));
+    }
+    fs::copy(source, dest)
+        .map_err(|e| format!("copying {} to {}: {e}", source.display(), dest.display()))?;
+    Ok(())
+}
+
+fn extract_fixture_from_tarball(tarball: &Path, dest: &Path) -> Result<(), String> {
+    let tmp = std::env::temp_dir().join(format!("oris-bench-stt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("creating {}: {e}", tmp.display()))?;
+    let result = (|| -> Result<(), String> {
+        let status = Command::new("tar")
+            .args([
+                "-xjf",
+                &tarball.to_string_lossy(),
+                "-C",
+                &tmp.to_string_lossy(),
+                STT_TARBALL_INNER,
+            ])
+            .status()
+            .map_err(|e| format!("running tar: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "tar extraction of {STT_TARBALL_INNER} from {} failed ({status})",
+                tarball.display()
+            ));
+        }
+        copy_verified(&tmp.join(STT_TARBALL_INNER), dest)
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    result
+}
+
+fn download_fixture_tarball(dest: &Path) -> Result<(), String> {
+    let info = models::find("sherpa-whisper-tiny-en")
+        .ok_or_else(|| "registry entry sherpa-whisper-tiny-en missing".to_string())?;
+    let tmp = std::env::temp_dir().join(format!("oris-bench-fixture-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("creating {}: {e}", tmp.display()))?;
+    let result = (|| -> Result<(), String> {
+        let tarball = tmp.join("sherpa-onnx-whisper-tiny.en.tar.bz2");
+        let agent = http_agent(Duration::from_secs(600));
+        let mut response = agent
+            .get(info.url)
+            .call()
+            .map_err(|e| format!("downloading {}: {e}", info.url))?;
+        let mut reader = response.body_mut().as_reader();
+        let mut out = fs::File::create(&tarball)
+            .map_err(|e| format!("creating {}: {e}", tarball.display()))?;
+        std::io::copy(&mut reader, &mut out)
+            .map_err(|e| format!("writing {}: {e}", tarball.display()))?;
+        drop(out);
+        drop(reader);
+        models::verify_file(&tarball, info.sha256, Some(info.bytes))
+            .map_err(|e| format!("verifying downloaded tarball: {e}"))?;
+        extract_fixture_from_tarball(&tarball, dest)
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Statistics helpers
+// ---------------------------------------------------------------------------
+
+/// Nearest-rank percentile over ascending-sorted values: rank
+/// `ceil(p/100 * n)`, 1-based, clamped to `[1, n]`. Empty input yields 0.0.
+fn percentile_nearest_rank(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = (p / 100.0 * sorted.len() as f64).ceil() as usize;
+    let rank = rank.clamp(1, sorted.len());
+    sorted[rank - 1]
+}
+
+fn stats_from(values: &[f64]) -> Stats {
+    if values.is_empty() {
+        return Stats {
+            mean: 0.0,
+            p50: 0.0,
+            p95: 0.0,
+            min: 0.0,
+            max: 0.0,
+        };
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Stats {
+        mean: values.iter().sum::<f64>() / values.len() as f64,
+        p50: percentile_nearest_rank(&sorted, 50.0),
+        p95: percentile_nearest_rank(&sorted, 95.0),
+        min: sorted[0],
+        max: sorted[sorted.len() - 1],
+    }
+}
+
+/// Most frequent text; ties resolve to the earliest first occurrence.
+fn modal_text(texts: &[&str]) -> Option<String> {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for text in texts {
+        if let Some(entry) = counts.iter_mut().find(|(t, _)| t == text) {
+            entry.1 += 1;
+        } else {
+            counts.push((text, 1));
+        }
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for &entry in &counts {
+        if best.is_none_or(|(_, best_count)| entry.1 > best_count) {
+            best = Some(entry);
+        }
+    }
+    best.map(|(text, _)| text.to_string())
+}
+
+/// Duration of a WAV byte body from its header (frames / sample rate).
+fn wav_duration_s(bytes: &[u8]) -> Option<f64> {
+    let reader = hound::WavReader::new(Cursor::new(bytes)).ok()?;
+    let spec = reader.spec();
+    if spec.sample_rate == 0 {
+        return None;
+    }
+    Some(f64::from(reader.duration()) / f64::from(spec.sample_rate))
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+// ---------------------------------------------------------------------------
+// Host / process context
+// ---------------------------------------------------------------------------
+
+fn parse_first_float(text: &str) -> Option<f64> {
+    text.split_whitespace()
+        .map(|token| token.trim_matches(|c| c == '{' || c == '}'))
+        .find_map(|token| token.parse::<f64>().ok())
+}
+
+fn parse_status_kib(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
+fn proc_status(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/status")).ok()
+}
+
+/// (RSS, VmHWM peak) in KiB for `pid` (`None` = this process); zeros off Linux.
+fn rss_kib_for_pid(pid: Option<u32>) -> (u64, u64) {
+    let pid = pid.unwrap_or_else(std::process::id);
+    let Some(text) = proc_status(pid) else {
+        return (0, 0);
+    };
+    let rss = parse_status_kib(&text, "VmRSS:");
+    let peak = parse_status_kib(&text, "VmHWM:");
+    (rss.unwrap_or(0), peak.unwrap_or(0))
+}
+
+fn rss_mib_for_pid(pid: Option<u32>) -> (f64, f64) {
+    let (rss, peak) = rss_kib_for_pid(pid);
+    (rss as f64 / 1024.0, peak as f64 / 1024.0)
+}
+
+fn read_loadavg1() -> f64 {
+    if let Ok(text) = fs::read_to_string("/proc/loadavg")
+        && let Some(value) = parse_first_float(&text)
+    {
+        return value;
+    }
+    // macOS fallback (bench hosts are Linux; this only keeps local runs sane).
+    if let Ok(output) = Command::new("sysctl").args(["-n", "vm.loadavg"]).output()
+        && output.status.success()
+        && let Ok(text) = String::from_utf8(output.stdout)
+        && let Some(value) = parse_first_float(&text)
+    {
+        return value;
+    }
+    0.0
+}
+
+fn host_cpu_model() -> String {
+    if let Ok(text) = fs::read_to_string("/proc/cpuinfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("model name") {
+                let model = rest.trim().trim_start_matches(':').trim();
+                if !model.is_empty() {
+                    return model.to_string();
+                }
+            }
+        }
+    }
+    if let Ok(output) = Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        && output.status.success()
+    {
+        let model = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !model.is_empty() {
+            return model;
+        }
+    }
+    "unknown".to_string()
+}
+
+fn host_ram_gib() -> f64 {
+    if let Ok(text) = fs::read_to_string("/proc/meminfo")
+        && let Some(kib) = parse_status_kib(&text, "MemTotal:")
+    {
+        return kib as f64 / 1024.0 / 1024.0;
+    }
+    if let Ok(output) = Command::new("sysctl").args(["-n", "hw.memsize"]).output()
+        && output.status.success()
+        && let Ok(bytes) = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<f64>()
+    {
+        return bytes / 1024.0 / 1024.0 / 1024.0;
+    }
+    0.0
+}
+
+fn git_sha() -> &'static str {
+    static SHA: LazyLock<String> = LazyLock::new(|| {
+        if let Ok(sha) = std::env::var("ORIS_GIT_SHA")
+            && !sha.trim().is_empty()
+        {
+            return sha.trim().to_string();
+        }
+        if let Ok(output) = Command::new("git").args(["rev-parse", "HEAD"]).output()
+            && output.status.success()
+        {
+            let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !sha.is_empty() {
+                return sha;
+            }
+        }
+        "unknown".to_string()
+    });
+    SHA.as_str()
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Civil (year, month, day, hour, minute, second) from Unix seconds (UTC).
+fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    );
+    // Howard Hinnant's civil_from_days, days offset from 1970-01-01.
+    let z = days + 719_468;
+    let era = if z >= 0 {
+        z / 146_097
+    } else {
+        (z - 146_096) / 146_097
+    };
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month, day, hour, minute, second)
+}
+
+fn format_utc(secs: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_from_unix(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn compact_utc(secs: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_from_unix(secs);
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+}
+
+#[derive(Debug, Serialize)]
+struct FixtureInfo {
+    id: String,
+    sha256: String,
+    duration_s: f64,
+    sample_rate: u32,
+    channels: u16,
+}
+#[derive(Debug, Serialize)]
+struct Stats {
+    mean: f64,
+    p50: f64,
+    p95: f64,
+    min: f64,
+    max: f64,
+}
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build();
+    ureq::Agent::from(config)
+}

@@ -1,0 +1,32 @@
+[
+  {
+    "id": "short",
+    "text": "Hello world.",
+    "chars": 12,
+    "words": 2
+  },
+  {
+    "id": "medium",
+    "text": "The quick brown fox jumps over the lazy dog near the river bank.",
+    "chars": 64,
+    "words": 13
+  },
+  {
+    "id": "long",
+    "text": "Local officials announced on Tuesday that the new community library will open next spring, offering reading rooms, computer access, classes for children and adults, and a small cafe run by volunteers. Residents welcomed the plan and said the building would give the town a warm, quiet place to study, meet friends, and learn new skills every single week.",
+    "chars": 354,
+    "words": 58
+  },
+  {
+    "id": "numbers",
+    "text": "The meeting begins at nine thirty on March the fifth, and tickets cost twenty dollars for adults and ten dollars for children under twelve.",
+    "chars": 139,
+    "words": 24
+  },
+  {
+    "id": "voxline",
+    "text": "The quick brown fox jumps over the lazy dog.",
+    "chars": 44,
+    "words": 9
+  }
+]
