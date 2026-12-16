@@ -29,7 +29,7 @@ pub struct Audio16kMono {
 }
 
 /// Options for one transcription request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TranscribeOpts {
     pub language: Option<String>,
 }
@@ -52,6 +52,12 @@ pub struct SynthAudio {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SynthOpts {
     pub speed: f32,
+}
+
+impl Default for SynthOpts {
+    fn default() -> Self {
+        Self { speed: 1.0 }
+    }
 }
 
 /// Static capabilities of an engine instance.
