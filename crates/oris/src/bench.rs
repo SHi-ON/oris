@@ -742,14 +742,10 @@ fn compact_utc(secs: u64) -> String {
     format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
 }
 
-#[derive(Debug, Serialize)]
-struct FixtureInfo {
-    id: String,
-    sha256: String,
-    duration_s: f64,
-    sample_rate: u32,
-    channels: u16,
-}
+// ---------------------------------------------------------------------------
+// Report schema (version 1)
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Serialize)]
 struct Stats {
     mean: f64,
@@ -758,6 +754,461 @@ struct Stats {
     min: f64,
     max: f64,
 }
+
+#[derive(Debug, Serialize)]
+struct RtfStats {
+    p50: f64,
+    p95: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct Throughput {
+    audio_s_per_s: Option<f64>,
+    req_per_s: f64,
+    chars_per_s: Option<f64>,
+    words_per_s: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct HostCtx {
+    loadavg_before: f64,
+    loadavg_after: f64,
+    host_polluted: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ModelRef {
+    name: String,
+    sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Rep {
+    i: u32,
+    valid: bool,
+    latency_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rtf: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_transcript_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_duration_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wav_bytes: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct Cell {
+    backend: String,
+    model: ModelRef,
+    kind: String,
+    mode: String,
+    fixture_id: String,
+    threads: u32,
+    concurrency: u32,
+    streaming: bool,
+    cold_start_ms: f64,
+    idle_rss_mib: f64,
+    peak_rss_mib: f64,
+    host: HostCtx,
+    n_valid: usize,
+    n_invalid: usize,
+    latency_ms: Stats,
+    engine_ms: Option<Stats>,
+    http_overhead_ms: Option<f64>,
+    ttfa_ms: Option<Stats>,
+    rtf: RtfStats,
+    throughput: Option<Throughput>,
+    reps: Vec<Rep>,
+}
+
+#[derive(Debug, Serialize)]
+struct ToolInfo {
+    name: String,
+    version: String,
+    git_sha: String,
+}
+
+#[derive(Debug, Serialize)]
+struct HostInfo {
+    cpu_model: String,
+    logical_cpus: usize,
+    ram_gib: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct FixtureInfo {
+    id: String,
+    sha256: String,
+    duration_s: f64,
+    sample_rate: u32,
+    channels: u16,
+}
+
+#[derive(Debug, Serialize)]
+struct RunConfig {
+    warmup_reps: u32,
+    measured_reps: u32,
+    threads_sweep: Vec<u32>,
+    concurrency_sweep: Vec<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct Report {
+    schema_version: u32,
+    tool: ToolInfo,
+    created_at_utc: String,
+    host: HostInfo,
+    fixtures: Vec<FixtureInfo>,
+    run_config: RunConfig,
+    cells: Vec<Cell>,
+}
+
+fn new_report(params: &BenchParams, fixtures: &Fixtures) -> Report {
+    Report {
+        schema_version: 1,
+        tool: ToolInfo {
+            name: "oris bench".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            git_sha: git_sha().to_string(),
+        },
+        created_at_utc: format_utc(now_unix_secs()),
+        host: HostInfo {
+            cpu_model: host_cpu_model(),
+            logical_cpus: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(0),
+            ram_gib: host_ram_gib(),
+        },
+        fixtures: fixture_infos(fixtures),
+        run_config: RunConfig {
+            warmup_reps: params.warmup,
+            measured_reps: params.reps,
+            threads_sweep: params.threads.clone(),
+            concurrency_sweep: params.concurrency.clone(),
+        },
+        cells: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cell finalisation (shared timing core)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RawRep {
+    latency_ms: f64,
+    engine_ms: Option<f64>,
+    transcript: Option<String>,
+    output_duration_s: Option<f64>,
+    wav_bytes: Option<usize>,
+    failed: bool,
+}
+
+impl RawRep {
+    fn failed(latency_ms: f64, wav_bytes: Option<usize>) -> Self {
+        Self {
+            latency_ms,
+            engine_ms: None,
+            transcript: None,
+            output_duration_s: None,
+            wav_bytes,
+            failed: true,
+        }
+    }
+}
+
+struct CellSpec<'a> {
+    backend: &'a str,
+    kind: BenchKind,
+    mode: &'a str,
+    fixture_id: &'a str,
+    threads: u32,
+    concurrency: u32,
+    cold_start_ms: f64,
+    idle_rss_mib: f64,
+    peak_pid: Option<u32>,
+    loadavg_before: f64,
+    loadavg_after: f64,
+    stt_duration_s: f64,
+    tts_fixture: Option<&'a TtsFixture>,
+    throughput_elapsed_s: Option<f64>,
+}
+
+fn build_cell(spec: &CellSpec<'_>, raw: Vec<RawRep>) -> Cell {
+    // Validity: STT reps must equal the cell modal transcript; TTS reps must
+    // land within 20% of the cell median output duration. Failed reps are
+    // always invalid. Validity is computed over successful reps only.
+    let valid: Vec<bool> = match spec.kind {
+        BenchKind::Stt => {
+            let texts: Vec<&str> = raw
+                .iter()
+                .filter(|r| !r.failed)
+                .filter_map(|r| r.transcript.as_deref())
+                .collect();
+            let modal = modal_text(&texts);
+            raw.iter()
+                .map(|r| {
+                    !r.failed && modal.is_some() && r.transcript.as_deref() == modal.as_deref()
+                })
+                .collect()
+        }
+        BenchKind::Tts => {
+            let mut durations: Vec<f64> = raw
+                .iter()
+                .filter(|r| !r.failed)
+                .filter_map(|r| r.output_duration_s)
+                .collect();
+            durations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let median = percentile_nearest_rank(&durations, 50.0);
+            raw.iter()
+                .map(|r| {
+                    !r.failed
+                        && median > 0.0
+                        && r.output_duration_s
+                            .is_some_and(|d| d >= median * 0.8 && d <= median * 1.2)
+                })
+                .collect()
+        }
+    };
+
+    let mut reps: Vec<Rep> = Vec::with_capacity(raw.len());
+    let mut valid_latencies: Vec<f64> = Vec::new();
+    let mut valid_engine_ms: Vec<f64> = Vec::new();
+    let mut valid_rtfs: Vec<f64> = Vec::new();
+    let mut valid_transcript_chars: usize = 0;
+    let mut valid_transcript_words: usize = 0;
+    let mut valid_output_duration_s: f64 = 0.0;
+    let mut n_valid: usize = 0;
+
+    for (idx, (rep, is_valid)) in raw.iter().zip(&valid).enumerate() {
+        let rtf = match spec.kind {
+            BenchKind::Stt => {
+                if spec.stt_duration_s > 0.0 {
+                    Some(rep.latency_ms / 1000.0 / spec.stt_duration_s)
+                } else {
+                    None
+                }
+            }
+            BenchKind::Tts => rep
+                .output_duration_s
+                .filter(|d| *d > 0.0)
+                .map(|d| rep.latency_ms / 1000.0 / d),
+        };
+        if *is_valid {
+            n_valid += 1;
+            valid_latencies.push(rep.latency_ms);
+            if let Some(engine_ms) = rep.engine_ms {
+                valid_engine_ms.push(engine_ms);
+            }
+            if let Some(rtf_value) = rtf {
+                valid_rtfs.push(rtf_value);
+            }
+            if let Some(text) = &rep.transcript {
+                valid_transcript_chars += text.chars().count();
+                valid_transcript_words += text.split_whitespace().count();
+            }
+            if let Some(duration) = rep.output_duration_s {
+                valid_output_duration_s += duration;
+            }
+        }
+        reps.push(Rep {
+            i: (idx + 1) as u32,
+            valid: *is_valid,
+            latency_ms: rep.latency_ms,
+            engine_ms: rep.engine_ms,
+            rtf,
+            output_transcript_chars: match spec.kind {
+                BenchKind::Stt => rep.transcript.as_ref().map(|t| t.chars().count()),
+                BenchKind::Tts => None,
+            },
+            output_duration_s: match spec.kind {
+                BenchKind::Tts => rep.output_duration_s,
+                BenchKind::Stt => None,
+            },
+            wav_bytes: rep.wav_bytes,
+        });
+    }
+
+    let latency_ms = stats_from(&valid_latencies);
+    let engine_ms = if valid_engine_ms.is_empty() {
+        None
+    } else {
+        Some(stats_from(&valid_engine_ms))
+    };
+    // Non-streaming TTS: first audio is only available with the complete
+    // response, so ttfa equals total latency for every valid rep.
+    let ttfa_ms = match spec.kind {
+        BenchKind::Tts if n_valid > 0 => Some(stats_from(&valid_latencies)),
+        _ => None,
+    };
+    let mut sorted_rtfs = valid_rtfs.clone();
+    sorted_rtfs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let rtf = RtfStats {
+        p50: percentile_nearest_rank(&sorted_rtfs, 50.0),
+        p95: percentile_nearest_rank(&sorted_rtfs, 95.0),
+    };
+
+    let throughput = if n_valid == 0 {
+        None
+    } else {
+        let total_s = spec
+            .throughput_elapsed_s
+            .unwrap_or_else(|| valid_latencies.iter().sum::<f64>() / 1000.0);
+        if total_s <= 0.0 {
+            None
+        } else {
+            let (audio_s_per_s, chars_per_s, words_per_s) = match spec.kind {
+                BenchKind::Stt => (
+                    Some(n_valid as f64 * spec.stt_duration_s / total_s),
+                    Some(valid_transcript_chars as f64 / total_s),
+                    Some(valid_transcript_words as f64 / total_s),
+                ),
+                BenchKind::Tts => {
+                    let fixture = spec.tts_fixture;
+                    (
+                        Some(valid_output_duration_s / total_s),
+                        fixture.map(|f| n_valid as f64 * f.chars as f64 / total_s),
+                        fixture.map(|f| n_valid as f64 * f.words as f64 / total_s),
+                    )
+                }
+            };
+            Some(Throughput {
+                audio_s_per_s,
+                req_per_s: n_valid as f64 / total_s,
+                chars_per_s,
+                words_per_s,
+            })
+        }
+    };
+
+    let (model_name, model_sha) = primary_model(
+        if spec.backend == "nspeech" {
+            EngineArg::Nspeech
+        } else {
+            EngineArg::Sherpa
+        },
+        spec.kind,
+    );
+    let (_, peak_rss_mib) = rss_mib_for_pid(spec.peak_pid);
+
+    Cell {
+        backend: spec.backend.to_string(),
+        model: ModelRef {
+            name: model_name.to_string(),
+            sha256: model_sha.to_string(),
+        },
+        kind: spec.kind.as_str().to_string(),
+        mode: spec.mode.to_string(),
+        fixture_id: spec.fixture_id.to_string(),
+        threads: spec.threads,
+        concurrency: spec.concurrency,
+        streaming: false,
+        cold_start_ms: spec.cold_start_ms,
+        idle_rss_mib: spec.idle_rss_mib,
+        peak_rss_mib,
+        host: HostCtx {
+            loadavg_before: spec.loadavg_before,
+            loadavg_after: spec.loadavg_after,
+            host_polluted: spec.loadavg_before > HOST_POLLUTED_LOAD1
+                || spec.loadavg_after > HOST_POLLUTED_LOAD1,
+        },
+        n_valid,
+        n_invalid: raw.len() - n_valid,
+        latency_ms,
+        engine_ms,
+        http_overhead_ms: None,
+        ttfa_ms,
+        rtf,
+        throughput,
+        reps,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+fn print_table(report: &Report) {
+    println!(
+        "{:<8} {:<4} {:<16} {:<8} {:>3} {:>3} {:>7} {:>10} {:>10} {:>8} {:>10} {:>10}",
+        "backend",
+        "kind",
+        "fixture",
+        "mode",
+        "thr",
+        "con",
+        "n_valid",
+        "lat_p50",
+        "lat_p95",
+        "rtf_p50",
+        "cold_ms",
+        "overhead"
+    );
+    for cell in &report.cells {
+        let overhead = cell
+            .http_overhead_ms
+            .map(|v| format!("{v:.3}"))
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "{:<8} {:<4} {:<16} {:<8} {:>3} {:>3} {:>7} {:>10.3} {:>10.3} {:>8.4} {:>10.1} {:>10}",
+            cell.backend,
+            cell.kind,
+            cell.fixture_id,
+            cell.mode,
+            cell.threads,
+            cell.concurrency,
+            cell.n_valid,
+            cell.latency_ms.p50,
+            cell.latency_ms.p95,
+            cell.rtf.p50,
+            cell.cold_start_ms,
+            overhead
+        );
+        if cell.n_invalid > 0 || cell.host.host_polluted {
+            println!(
+                "  warning: {} invalid rep(s); host_polluted={} (loadavg {:.2} -> {:.2})",
+                cell.n_invalid,
+                cell.host.host_polluted,
+                cell.host.loadavg_before,
+                cell.host.loadavg_after
+            );
+        }
+    }
+}
+
+fn finish_named(report: &Report, requested: Option<PathBuf>) -> Result<(), String> {
+    let path = requested.unwrap_or_else(|| {
+        PathBuf::from(format!("oris-bench-{}.json", compact_utc(now_unix_secs())))
+    });
+    let json = serde_json::to_string_pretty(report)
+        .map_err(|e| format!("serialising bench report: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    print_table(report);
+    println!("wrote {}", path.display());
+
+    let zero_valid: Vec<&Cell> = report.cells.iter().filter(|c| c.n_valid == 0).collect();
+    if !zero_valid.is_empty() {
+        let description = zero_valid
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {} fixture={} mode={} concurrency={}",
+                    c.backend, c.kind, c.fixture_id, c.mode, c.concurrency
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "{} cell(s) produced zero valid reps: {description}",
+            zero_valid.len()
+        ));
+    }
+    Ok(())
+}
+
 fn http_agent(timeout: Duration) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
