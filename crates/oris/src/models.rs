@@ -157,10 +157,10 @@ fn download_all(
     };
 
     for info in infos {
-        if info.is_downloaded(models_dir) {
-            eprintln!("{}: already downloaded", info.name);
-            continue;
-        }
+        // `download` itself verifies the hashes of already-present
+        // files before treating them as downloaded (the size-only
+        // `is_downloaded` check is only the `list` fast path), so
+        // there is no trusted short-circuit here.
         let mut last_pct: Option<u64> = None;
         let mut progress = |downloaded: u64, total: u64| {
             let pct = downloaded
@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn already_downloaded_is_noop_even_offline() {
+    fn same_size_wrong_contents_is_not_trusted_even_offline() {
         let dir = TempDir::new("noop");
         let info = oris_core::models::find("sherpa-silero-vad-v5").unwrap();
         let file = dir.path().join(info.files[0].path);
@@ -299,13 +299,18 @@ mod tests {
             .unwrap()
             .set_len(info.files[0].bytes)
             .unwrap();
-        download_all(
+        // Right size (sparse zeros) but wrong sha256: the download
+        // path verifies hashes, so offline it errors instead of
+        // reporting the model as already downloaded.
+        let err = download_all(
             &["sherpa-silero-vad-v5".to_string()],
             false,
             true,
             dir.path(),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(err.contains("sha256 mismatch"), "{err}");
+        assert!(err.contains(info.files[0].path), "{err}");
     }
 
     #[test]

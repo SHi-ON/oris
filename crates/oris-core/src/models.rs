@@ -20,6 +20,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -46,12 +47,15 @@ impl ModelKind {
     }
 }
 
-/// One file an entry must produce: path relative to the models directory
-/// and its exact size in bytes.
+/// One file an entry must produce: path relative to the models directory,
+/// its exact size in bytes, and the sha256 of its installed contents.
+/// For tar entries the hashes were measured from the extracted files;
+/// for single-file entries they equal the artifact `sha256`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFile {
     pub path: &'static str,
     pub bytes: u64,
+    pub sha256: &'static str,
 }
 
 /// One pinned downloadable model artifact.
@@ -121,14 +125,17 @@ pub static REGISTRY: &[ModelInfo] = &[
             ModelFile {
                 path: "sherpa-onnx-whisper-tiny.en/tiny.en-encoder.int8.onnx",
                 bytes: 12_937_772,
+                sha256: "0ce578b827c94a961aacb8fa14b02f096504b337e5c94be37c36238cbe3e8bc6",
             },
             ModelFile {
                 path: "sherpa-onnx-whisper-tiny.en/tiny.en-decoder.int8.onnx",
                 bytes: 89_853_865,
+                sha256: "06c0e6ff6348d427e51839219d1c886c18cfdf411e629e33f5e1679bff9c1527",
             },
             ModelFile {
                 path: "sherpa-onnx-whisper-tiny.en/tiny.en-tokens.txt",
                 bytes: 835_554,
+                sha256: "306cd27f03c1a714eca7108e03d66b7dc042abe8c258b44c199a7ed9838dd930",
             },
         ],
     },
@@ -142,14 +149,17 @@ pub static REGISTRY: &[ModelInfo] = &[
             ModelFile {
                 path: "kokoro-int8-en-v0_19/model.int8.onnx",
                 bytes: 134_186_977,
+                sha256: "e0530c5031c03c5dc957edfc6d72582c2246e9b4566643ff67eeb03610c11641",
             },
             ModelFile {
                 path: "kokoro-int8-en-v0_19/voices.bin",
                 bytes: 5_755_904,
+                sha256: "a372c67b056ef0b695c375d39b99630d23fb07ad4c8d87aa32a19a62fca523ad",
             },
             ModelFile {
                 path: "kokoro-int8-en-v0_19/tokens.txt",
                 bytes: 1_078,
+                sha256: "4f31c71282d14af4e926cd12462078fe9d20d00c589e63fe2750a8f56d6d7f7b",
             },
         ],
     },
@@ -162,6 +172,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "lexicon-en-us.txt",
             bytes: 6_305_773,
+            sha256: "8b67ae549a465eee78f92ecb74644ad90c3c58ce65f19c68baf85878a10ef73a",
         }],
     },
     ModelInfo {
@@ -174,6 +185,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "silero_vad_v5.onnx",
             bytes: 2_313_101,
+            sha256: "6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396",
         }],
     },
     // NSpeech assets below were measured from the quantized artifacts.
@@ -188,6 +200,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/moonshine_q8_0.gguf",
             bytes: 283_274_336,
+            sha256: "2d7820925aab984e31a98dc6cf3225dcc03b660efa2859795978bfc4cc2b2c11",
         }],
     },
     ModelInfo {
@@ -199,6 +212,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/moonshine-config.json",
             bytes: 1_212,
+            sha256: "5abd0d66a5bff2f0d67b6e0531230c449158c7fb7c5e5015f5ff67bb5e613234",
         }],
     },
     ModelInfo {
@@ -210,6 +224,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/moonshine-tokenizer.json",
             bytes: 1_676_069,
+            sha256: "28bbc54a47dfa33673affa26010f23ac452685b18c76e81451d9b3ea25a54d54",
         }],
     },
     ModelInfo {
@@ -221,6 +236,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/kokoro_q8_0.gguf",
             bytes: 140_370_720,
+            sha256: "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853",
         }],
     },
     ModelInfo {
@@ -232,6 +248,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/kokoro-config.json",
             bytes: 2_351,
+            sha256: "5abb01e2403b072bf03d04fde160443e209d7a0dad49a423be15196b9b43c17f",
         }],
     },
     ModelInfo {
@@ -243,6 +260,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/kokoro-af_heart.safetensors",
             bytes: 522_320,
+            sha256: "a08cae8ed90703144760aa9a2cf09559ebba9c2f5e22844a802ae02d0d9c2bfa",
         }],
     },
     ModelInfo {
@@ -254,6 +272,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/us_gold.json",
             bytes: 3_000_469,
+            sha256: "dc414872a49a28ae6c141463d502fd945f3b2fde040484fdc47d00cc4612686f",
         }],
     },
     ModelInfo {
@@ -265,6 +284,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/us_silver.json",
             bytes: 3_099_517,
+            sha256: "de8f67be911bb6c659187b4a65fd966b6a30e56350e0f790d763210b053ac475",
         }],
     },
     ModelInfo {
@@ -279,6 +299,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/vad16_q8_0.gguf",
             bytes: 673_856,
+            sha256: "b6e42e449ae92261f953ca6aa922d19decd06922a5ff98d9ea98b1300de4a289",
         }],
     },
     ModelInfo {
@@ -290,6 +311,7 @@ pub static REGISTRY: &[ModelInfo] = &[
         files: &[ModelFile {
             path: "nspeech/vad16.config.json.zst",
             bytes: 197,
+            sha256: "40be98f3957c84bad919fbf7a98eb0dae609ef221277c6a11f34867b5dff66e7",
         }],
     },
 ];
@@ -358,20 +380,114 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn tmp_path(dir: &Path, file_name: &str) -> PathBuf {
-    dir.join(format!(".{file_name}.part-{}", std::process::id()))
+fn tmp_candidate(dir: &Path, file_name: &str, seq: u64) -> PathBuf {
+    dir.join(format!(".{file_name}.part-{}-{seq}", std::process::id()))
+}
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_tmp_file(dir: &Path, file_name: &str) -> Result<(PathBuf, fs::File), ModelError> {
+    create_tmp_file_from(dir, file_name, NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Create a temp file exclusively (`create_new`), retrying with the
+/// next sequence number when the candidate already exists, so a
+/// concurrent or leftover file is never truncated.
+fn create_tmp_file_from(
+    dir: &Path,
+    file_name: &str,
+    start_seq: u64,
+) -> Result<(PathBuf, fs::File), ModelError> {
+    let mut last_err: Option<io::Error> = None;
+    for i in 0..64u64 {
+        let path = tmp_candidate(dir, file_name, start_seq.saturating_add(i));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(ModelError::Io(e)),
+        }
+    }
+    Err(ModelError::Io(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "temp file exists")
+    })))
+}
+
+/// Verify size and sha256 of every installed file. This is the check
+/// [`download`] runs before trusting files that are already present;
+/// [`ModelInfo::is_downloaded`] (size only) stays the fast check for
+/// listings.
+fn verify_installed_files(info: &ModelInfo, models_dir: &Path) -> Result<(), ModelError> {
+    for f in info.files {
+        let path = models_dir.join(f.path);
+        let actual_bytes = fs::metadata(&path)?.len();
+        if actual_bytes != f.bytes {
+            return Err(ModelError::SizeMismatch {
+                name: f.path.to_string(),
+                expected: f.bytes,
+                actual: actual_bytes,
+            });
+        }
+        let actual = hash_file(&path)?;
+        if actual != f.sha256 {
+            return Err(ModelError::HashMismatch {
+                name: f.path.to_string(),
+                expected: f.sha256.to_string(),
+                actual,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn file_matches(f: &ModelFile, models_dir: &Path) -> bool {
+    fs::metadata(models_dir.join(f.path)).is_ok_and(|m| m.is_file() && m.len() == f.bytes)
+}
+
+/// Unpack a `.tar.bz2` artifact into `models_dir`, then check the
+/// entry's expected files are present at the recorded sizes.
+fn extract_tar(tmp: &Path, info: &ModelInfo, models_dir: &Path) -> Result<(), ModelError> {
+    let file = fs::File::open(tmp)?;
+    let mut archive = tar::Archive::new(bzip2::read::BzDecoder::new(file));
+    archive
+        .unpack(models_dir)
+        .map_err(|e| ModelError::Extract(info.name.to_string(), e.to_string()))?;
+    if !info.is_downloaded(models_dir) {
+        let missing: Vec<&str> = info
+            .files
+            .iter()
+            .filter(|f| !file_matches(f, models_dir))
+            .map(|f| f.path)
+            .collect();
+        return Err(ModelError::Extract(
+            info.name.to_string(),
+            format!(
+                "extraction did not produce expected files: {}",
+                missing.join(", ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Download a model artifact into `models_dir`, verify it, and install it.
 ///
-/// - Already-downloaded models (per [`ModelInfo::is_downloaded`]) are a
-///   no-op and never touch the network.
+/// - Already-present models (right sizes per [`ModelInfo::is_downloaded`])
+///   have every installed file's sha256 verified first: a match is a
+///   no-op that never touches the network, a mismatch re-downloads
+///   online (repair) or errors offline.
 /// - With `offline = true` a missing model errors immediately, naming the
 ///   `oris models download <name>` command; nothing is fetched.
-/// - Otherwise the artifact streams to a temp file in the destination
-///   directory while its sha256 is computed, the size and hash are checked
-///   against the registry, and only then is it installed: single files by
-///   atomic rename, `.tar.bz2` archives by extraction into `models_dir`.
+/// - Otherwise the artifact streams to an exclusively created temp file
+///   in the destination directory while its sha256 is computed; the
+///   stream aborts as soon as it exceeds the recorded size, and the
+///   size and hash are checked against the registry before install:
+///   single files by atomic rename, `.tar.bz2` archives by extraction
+///   into `models_dir` followed by a check that the expected files
+///   were produced.
 /// - `progress(downloaded, total)` is called as bytes arrive (and once
 ///   with `(bytes, bytes)` on the already-downloaded no-op path).
 pub fn download(
@@ -381,8 +497,15 @@ pub fn download(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), ModelError> {
     if info.is_downloaded(models_dir) {
-        progress(info.bytes, info.bytes);
-        return Ok(());
+        match verify_installed_files(info, models_dir) {
+            Ok(()) => {
+                progress(info.bytes, info.bytes);
+                return Ok(());
+            }
+            Err(e @ ModelError::HashMismatch { .. }) if offline => return Err(e),
+            Err(ModelError::HashMismatch { .. }) => {}
+            Err(e) => return Err(e),
+        }
     }
     if offline {
         return Err(ModelError::Offline(info.name.to_string()));
@@ -407,23 +530,16 @@ pub fn download(
         )
     };
     fs::create_dir_all(&dest_dir)?;
-    let tmp = tmp_path(&dest_dir, file_name);
+    let (tmp, tmp_file) = create_tmp_file(&dest_dir, file_name)?;
 
-    let result = download_to_tmp(info, &tmp, progress);
+    let result = download_to_tmp(info, tmp_file, progress);
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
 
     if is_tar {
-        let extract = (|| -> Result<(), ModelError> {
-            let file = fs::File::open(&tmp)?;
-            let mut archive = tar::Archive::new(bzip2::read::BzDecoder::new(file));
-            archive
-                .unpack(models_dir)
-                .map_err(|e| ModelError::Extract(info.name.to_string(), e.to_string()))?;
-            Ok(())
-        })();
+        let extract = extract_tar(&tmp, info, models_dir);
         let _ = fs::remove_file(&tmp);
         extract
     } else {
@@ -443,7 +559,7 @@ pub fn download(
 
 fn download_to_tmp(
     info: &ModelInfo,
-    tmp: &Path,
+    mut out: fs::File,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), ModelError> {
     let mut response = ureq::get(info.url)
@@ -452,27 +568,10 @@ fn download_to_tmp(
             url: info.url.to_string(),
             message: e.to_string(),
         })?;
-    let mut reader = response.body_mut().as_reader();
-    let mut out = fs::File::create(tmp)?;
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| ModelError::Download {
-            url: info.url.to_string(),
-            message: e.to_string(),
-        })?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
-        downloaded += n as u64;
-        progress(downloaded, info.bytes);
-    }
+    let reader = response.body_mut().as_reader();
+    let (downloaded, actual) = stream_bounded(info, reader, &mut out, progress)?;
     out.flush()?;
     drop(out);
-    drop(reader);
 
     if downloaded != info.bytes {
         return Err(ModelError::SizeMismatch {
@@ -481,7 +580,6 @@ fn download_to_tmp(
             actual: downloaded,
         });
     }
-    let actual = hex(&hasher.finalize());
     if actual != info.sha256 {
         return Err(ModelError::HashMismatch {
             name: info.name.to_string(),
@@ -490,6 +588,44 @@ fn download_to_tmp(
         });
     }
     Ok(())
+}
+
+/// Copy `reader` to `out` while hashing, stopping as soon as more
+/// than the recorded size arrives (the reader is capped at
+/// `bytes + 1`, and the chunk that crosses the limit errors before
+/// anything beyond the limit is written). Returns the byte count
+/// and the hex sha256 of what was written.
+fn stream_bounded<R: Read>(
+    info: &ModelInfo,
+    reader: R,
+    out: &mut fs::File,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(u64, String), ModelError> {
+    let mut limited = reader.take(info.bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = limited.read(&mut buf).map_err(|e| ModelError::Download {
+            url: info.url.to_string(),
+            message: e.to_string(),
+        })?;
+        if n == 0 {
+            break;
+        }
+        downloaded += n as u64;
+        if downloaded > info.bytes {
+            return Err(ModelError::SizeMismatch {
+                name: info.name.to_string(),
+                expected: info.bytes,
+                actual: downloaded,
+            });
+        }
+        out.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        progress(downloaded, info.bytes);
+    }
+    Ok((downloaded, hex(&hasher.finalize())))
 }
 
 #[cfg(test)]
@@ -528,6 +664,15 @@ mod tests {
             assert!(!info.files.is_empty(), "{}: no files", info.name);
             for f in info.files {
                 assert!(f.bytes > 0, "{}:{} zero file bytes", info.name, f.path);
+                assert_eq!(f.sha256.len(), 64, "{}:{} sha256 length", info.name, f.path);
+                assert!(
+                    f.sha256
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                    "{}:{} sha256 must be lowercase hex",
+                    info.name,
+                    f.path
+                );
                 assert!(paths.insert(f.path), "duplicate installed path {}", f.path);
             }
         }
@@ -553,6 +698,11 @@ mod tests {
                 assert_eq!(
                     info.files[0].bytes, info.bytes,
                     "{}: installed file size must equal download size",
+                    info.name
+                );
+                assert_eq!(
+                    info.files[0].sha256, info.sha256,
+                    "{}: installed file hash must equal download hash",
                     info.name
                 );
             }
@@ -603,13 +753,181 @@ mod tests {
         // Wrong size: present but not downloaded.
         fs::write(&dest, b"x").unwrap();
         assert!(!info.is_downloaded(&dir));
-        // Correct size (sparse): downloaded.
+        // Correct size (sparse): the size-only fast check reports
+        // downloaded (that is what `models list` shows)...
         let f = fs::OpenOptions::new().write(true).open(&dest).unwrap();
         f.set_len(info.files[0].bytes).unwrap();
         drop(f);
         assert!(info.is_downloaded(&dir));
-        // Offline download of a present model is a no-op success.
-        download(info, &dir, true, &mut |_, _| {}).unwrap();
+        // ...but `download` verifies the installed file's sha256
+        // before trusting it, so the zero-filled sparse file is a
+        // hash mismatch (it cannot be repaired offline).
+        let err = download(info, &dir, true, &mut |_, _| {}).unwrap_err();
+        assert!(
+            matches!(err, ModelError::HashMismatch { .. }),
+            "expected HashMismatch, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(info.files[0].path),
+            "hash error must name the installed file, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_verifies_hashes_of_already_present_files() {
+        // sha256 of the synthetic contents "hello oris" (10 bytes).
+        const SHA: &str = "6920838679e10c384518667af434253835415259cc664e693776fddcba9616f1";
+        static FILES: &[ModelFile] = &[ModelFile {
+            path: "synthetic.bin",
+            bytes: 10,
+            sha256: SHA,
+        }];
+        let dir = temp_dir("verify-present");
+        let dest = dir.join("synthetic.bin");
+        fs::write(&dest, b"hello oris").unwrap();
+        assert_eq!(hash_file(&dest).unwrap(), SHA);
+        let info = ModelInfo {
+            name: "synthetic",
+            kind: ModelKind::Stt,
+            url: "https://example.invalid/synthetic.bin",
+            sha256: SHA,
+            bytes: 10,
+            files: FILES,
+        };
+        // Correct-size file with the right hash: offline no-op success.
+        assert!(info.is_downloaded(&dir));
+        download(&info, &dir, true, &mut |_, _| {}).unwrap();
+        // Same size, wrong contents: the hash check rejects it.
+        fs::write(&dest, b"HELLO ORIS").unwrap();
+        assert!(info.is_downloaded(&dir), "size-only check still passes");
+        let err = download(&info, &dir, true, &mut |_, _| {}).unwrap_err();
+        assert!(
+            matches!(err, ModelError::HashMismatch { .. }),
+            "expected HashMismatch, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_file_creation_never_truncates_an_existing_file() {
+        let dir = temp_dir("tmp-exclusive");
+        // A file already sits at the first candidate path: creation
+        // must skip it (retry) instead of truncating it.
+        let blocked = tmp_candidate(&dir, "model.bin", 7777);
+        fs::write(&blocked, b"keep me").unwrap();
+        let (path, file) = create_tmp_file_from(&dir, "model.bin", 7777).unwrap();
+        assert_ne!(path, blocked);
+        drop(file);
+        assert_eq!(fs::read(&blocked).unwrap(), b"keep me".to_vec());
+        // Successive creations never hand out the same path.
+        let (first, _) = create_tmp_file(&dir, "model.bin").unwrap();
+        let (second, _) = create_tmp_file(&dir, "model.bin").unwrap();
+        assert_ne!(first, second);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversize_download_stream_aborts_before_writing_beyond_limit() {
+        static FILES: &[ModelFile] = &[ModelFile {
+            path: "tiny.bin",
+            bytes: 4,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        }];
+        let info = ModelInfo {
+            name: "tiny",
+            kind: ModelKind::Stt,
+            url: "https://example.invalid/tiny.bin",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            bytes: 4,
+            files: FILES,
+        };
+        let dir = temp_dir("oversize-stream");
+        let path = dir.join("out.bin");
+        let mut out = fs::File::create(&path).unwrap();
+        let err = stream_bounded(
+            &info,
+            std::io::Cursor::new(b"123456789".to_vec()),
+            &mut out,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        drop(out);
+        match err {
+            ModelError::SizeMismatch {
+                expected, actual, ..
+            } => {
+                assert_eq!(expected, 4);
+                assert_eq!(actual, 5, "reader is capped at bytes + 1");
+            }
+            other => panic!("expected SizeMismatch, got {other:?}"),
+        }
+        assert!(
+            fs::metadata(&path).unwrap().len() <= 4,
+            "nothing beyond the recorded size may be written"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_tar_reports_missing_expected_files() {
+        static FILES: &[ModelFile] = &[
+            ModelFile {
+                path: "present.txt",
+                bytes: 3,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            },
+            ModelFile {
+                path: "missing.txt",
+                bytes: 4,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            },
+        ];
+        let info = ModelInfo {
+            name: "synthetic-tar",
+            kind: ModelKind::Stt,
+            url: "https://example.invalid/synthetic.tar.bz2",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            bytes: 128,
+            files: FILES,
+        };
+        let dir = temp_dir("extract-missing");
+        let tar_path = dir.join("in.tar.bz2");
+        {
+            let encoder = bzip2::write::BzEncoder::new(
+                fs::File::create(&tar_path).unwrap(),
+                bzip2::Compression::default(),
+            );
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(3);
+            header.set_mode(0o644);
+            header.set_path("present.txt").unwrap();
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "present.txt", &b"abc"[..])
+                .unwrap();
+            let encoder = builder.into_inner().unwrap();
+            encoder.finish().unwrap();
+        }
+        let models_dir = dir.join("models");
+        fs::create_dir_all(&models_dir).unwrap();
+        let err = extract_tar(&tar_path, &info, &models_dir).unwrap_err();
+        match err {
+            ModelError::Extract(name, message) => {
+                assert_eq!(name, "synthetic-tar");
+                assert!(
+                    message.contains("missing.txt"),
+                    "error must name the missing file: {message}"
+                );
+                assert!(
+                    !message.contains("present.txt"),
+                    "present file must not be reported missing: {message}"
+                );
+            }
+            other => panic!("expected Extract error, got {other:?}"),
+        }
+        assert!(models_dir.join("present.txt").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 
