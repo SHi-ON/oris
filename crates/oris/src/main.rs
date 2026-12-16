@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{CommandFactory, Parser, Subcommand};
 
 mod models;
+mod serve;
 
 /// Speech-to-text and text-to-speech server that runs entirely on CPU.
 #[derive(Parser)]
@@ -19,7 +20,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Start the HTTP speech server.
-    Serve,
+    Serve(serve::ServeArgs),
     /// List, download, and locate speech models.
     Models(models::ModelsArgs),
     /// Benchmark speech engines and the HTTP server.
@@ -32,14 +33,26 @@ fn main() {
     #[cfg(feature = "nspeech")]
     let _ = oris_nspeech::ENGINE;
 
-    let cli = Cli::parse();
+    let Cli {
+        models_dir,
+        command,
+    } = Cli::parse();
 
-    match cli.command {
-        Some(Command::Serve) => {
-            println!("oris serve: not yet implemented");
+    match command {
+        Some(Command::Serve(args)) => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build();
+            let result = runtime
+                .map_err(|e| format!("building tokio runtime: {e}"))
+                .and_then(|rt| rt.block_on(serve::run(args, models_dir)));
+            if let Err(e) = result {
+                eprintln!("oris serve: {e}");
+                std::process::exit(1);
+            }
         }
         Some(Command::Models(args)) => {
-            if let Err(e) = models::run(args, cli.models_dir) {
+            if let Err(e) = models::run(args, models_dir) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }

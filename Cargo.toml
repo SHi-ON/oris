@@ -14,5 +14,6 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+oris-core = { path = "crates/oris-core" }
 oris-sherpa = { path = "crates/oris-sherpa" }
 oris-nspeech = { path = "crates/oris-nspeech" }

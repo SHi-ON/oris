@@ -14,7 +14,15 @@ sherpa = ["dep:oris-sherpa"]
 nspeech = ["dep:oris-nspeech", "oris-nspeech/nspeech"]
 
 [dependencies]
+axum = { version = "0.8", features = ["multipart"] }
 clap.workspace = true
-oris-core = { path = "../oris-core" }
+hound = "3"
+oris-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 oris-sherpa = { workspace = true, optional = true }
 oris-nspeech = { workspace = true, optional = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
