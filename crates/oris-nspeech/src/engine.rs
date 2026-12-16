@@ -19,16 +19,20 @@
 //! which loads the VAD from a hardcoded relative `assets` directory;
 //! utterances up to 60 s (the MVP batch contract) are unaffected.
 //!
-//! Threading: NSpeech parallelises via rayon's global pool, sized by
-//! the `RAYON_NUM_THREADS` environment variable at first use.
-//! [`NspeechEngine::load`] sets it from the `threads` argument before
-//! loading any model. Rayon's pool is once-per-process: a later
-//! `load` (or an earlier rayon user) cannot resize it, so the first
-//! engine loaded in the process fixes the thread count.
+//! Threading: NSpeech parallelises via rayon's global pool. The
+//! first [`NspeechEngine::load`] in the process builds that pool
+//! exactly once (via `rayon::ThreadPoolBuilder::build_global`)
+//! with its `threads` argument, before loading any model and before
+//! any env-based pool sizing can happen; no environment variable is
+//! mutated. Rayon's global pool is once-per-process, so a later
+//! `load` with a different thread count fails, naming the count the
+//! pool was first built with.
 
 use std::path::Path;
 #[cfg(feature = "nspeech")]
 use std::path::PathBuf;
+#[cfg(feature = "nspeech")]
+use std::sync::{Once, OnceLock};
 #[cfg(feature = "nspeech")]
 use std::time::Instant;
 
@@ -81,6 +85,61 @@ fn resolve_assets(models_dir: &Path) -> Result<PathBuf, EngineError> {
     Ok(dir)
 }
 
+/// Thread count the rayon global pool was built with, when this
+/// crate's first `load` built it.
+#[cfg(feature = "nspeech")]
+static RAYON_POOL_THREADS: OnceLock<i32> = OnceLock::new();
+/// Why building the global pool failed (already built by someone
+/// else before the first `load`).
+#[cfg(feature = "nspeech")]
+static RAYON_POOL_ERROR: OnceLock<String> = OnceLock::new();
+#[cfg(feature = "nspeech")]
+static RAYON_POOL_INIT: Once = Once::new();
+
+#[cfg(any(feature = "nspeech", test))]
+fn check_rayon_threads(first: i32, requested: i32) -> Result<(), EngineError> {
+    if first == requested {
+        Ok(())
+    } else {
+        Err(EngineError::Model(format!(
+            "rayon thread pool already initialized with {first} threads; \
+             cannot load the nspeech engine with {requested} threads in the same process"
+        )))
+    }
+}
+
+/// Build rayon's global pool exactly once with `threads` (the first
+/// call wins). Later calls with the same count are fine; a different
+/// count errors, naming the first-set value.
+#[cfg(feature = "nspeech")]
+fn init_rayon_pool(threads: i32) -> Result<(), EngineError> {
+    RAYON_POOL_INIT.call_once(|| {
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(threads as usize)
+            .build_global()
+        {
+            Ok(()) => {
+                let _ = RAYON_POOL_THREADS.set(threads);
+            }
+            Err(e) => {
+                let _ = RAYON_POOL_ERROR.set(format!(
+                    "rayon global thread pool was already initialized before \
+                     the nspeech engine loaded: {e}"
+                ));
+            }
+        }
+    });
+    if let Some(first) = RAYON_POOL_THREADS.get() {
+        return check_rayon_threads(*first, threads);
+    }
+    Err(EngineError::Model(
+        RAYON_POOL_ERROR
+            .get()
+            .cloned()
+            .unwrap_or_else(|| "rayon global thread pool was already initialized".to_string()),
+    ))
+}
+
 #[cfg(any(feature = "nspeech", test))]
 fn check_voice(voice: &str) -> Result<(), EngineError> {
     if voice == VOICE_AF_HEART {
@@ -108,9 +167,9 @@ pub struct NspeechEngine {
 
 impl NspeechEngine {
     /// Load Moonshine + Kokoro from `<models_dir>/nspeech/`.
-    /// `threads` must be positive; it is published to
-    /// `RAYON_NUM_THREADS` before the first rayon-backed call (see
-    /// the module docs for the once-per-process caveat).
+    /// `threads` must be positive; the first load in the process
+    /// builds rayon's global pool with it before anything else
+    /// rayon-backed runs (see the module docs).
     pub fn load(models_dir: &Path, threads: i32) -> Result<Self, EngineError> {
         if threads <= 0 {
             return Err(EngineError::Model(format!(
@@ -128,12 +187,7 @@ impl NspeechEngine {
         }
         #[cfg(feature = "nspeech")]
         {
-            // SAFETY: `load` runs once at startup, before the engine
-            // serves requests; this is the only `RAYON_NUM_THREADS`
-            // write in the process.
-            unsafe {
-                std::env::set_var("RAYON_NUM_THREADS", threads.to_string());
-            }
+            init_rayon_pool(threads)?;
 
             let assets = resolve_assets(models_dir)?;
             let device =
@@ -204,9 +258,9 @@ impl Engine for NspeechEngine {
             if audio.samples.is_empty() {
                 return Err(EngineError::InvalidAudio("empty audio".into()));
             }
+            let start = Instant::now();
             let device = speech::parakeet::get_device()
                 .map_err(|e| EngineError::Inference(e.to_string()))?;
-            let start = Instant::now();
             let text = self
                 .moonshine
                 .transcribe(&audio.samples, &device)
@@ -280,6 +334,20 @@ mod tests {
                 .expect("must fail");
             assert!(matches!(err, EngineError::Model(_)), "{err}");
         }
+    }
+
+    #[test]
+    fn rayon_thread_count_change_after_first_init_is_rejected() {
+        assert!(check_rayon_threads(4, 4).is_ok());
+        let err = check_rayon_threads(4, 2).unwrap_err();
+        let EngineError::Model(msg) = &err else {
+            panic!("expected Model error, got {err}");
+        };
+        assert!(
+            msg.contains("already initialized with 4 threads"),
+            "error must name the first-set count: {msg}"
+        );
+        assert!(msg.contains("2 threads"), "{msg}");
     }
 
     #[test]

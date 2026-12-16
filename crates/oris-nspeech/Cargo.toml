@@ -5,10 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-nspeech = ["dep:speech"]
+nspeech = ["dep:speech", "dep:rayon"]
 
 [dependencies]
 oris-core = { path = "../oris-core" }
+rayon = { version = "1", optional = true }
 speech = { git = "https://github.com/dropbox/nspeech", rev = "ffce1c15389e25df6de0bba7417643271979b8bd", package = "speech", optional = true }
 
 [dev-dependencies]
