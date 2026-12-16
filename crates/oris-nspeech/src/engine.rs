@@ -1,0 +1,339 @@
+//! NSpeech engine: Moonshine V2 STT + Kokoro TTS behind one
+//! `oris_core::Engine`.
+//!
+//! Assets resolve under `<models_dir>/nspeech/` (registry layout); the
+//! required files are listed in `REQUIRED_FILES` below. A missing file
+//! is a [`EngineError::Model`] naming the file and the exact
+//! `oris models download <registry-name>` command.
+//!
+//! Transcription path choice (deliberate, proven in testing): batch
+//! requests use the upstream plain `MoonshineModel::transcribe` (the
+//! `bench_moonshine` path), which produced the exact fixture
+//! transcript. The VAD-streaming `stream_try_update`/`stream_finalize`
+//! path is *not* used for batch: testing showed it split mid-sentence
+//! ("Ask not." as its own segment, a dropped word at the join).
+//! [`EngineInfo::streaming_stt`] still reports `true` because the
+//! upstream model is streaming-capable; the HTTP batch route simply
+//! does not segment. Known upstream limitation carried over: audio
+//! over 60 s makes `transcribe` fall back to its internal VAD split,
+//! which loads the VAD from a hardcoded relative `assets` directory;
+//! utterances up to 60 s (the MVP batch contract) are unaffected.
+//!
+//! Threading: NSpeech parallelises via rayon's global pool, sized by
+//! the `RAYON_NUM_THREADS` environment variable at first use.
+//! [`NspeechEngine::load`] sets it from the `threads` argument before
+//! loading any model. Rayon's pool is once-per-process: a later
+//! `load` (or an earlier rayon user) cannot resize it, so the first
+//! engine loaded in the process fixes the thread count.
+
+use std::path::Path;
+#[cfg(feature = "nspeech")]
+use std::path::PathBuf;
+#[cfg(feature = "nspeech")]
+use std::time::Instant;
+
+use oris_core::{
+    Audio16kMono, Engine, EngineError, EngineInfo, SynthAudio, SynthOpts, TranscribeOpts,
+    Transcript, VoiceInfo,
+};
+
+#[cfg(feature = "nspeech")]
+use speech::kokoro::{KokoroConfig, KokoroModel, Phonemizer};
+#[cfg(feature = "nspeech")]
+use speech::moonshine::MoonshineModel;
+
+/// The single TTS voice this engine offers.
+pub const VOICE_AF_HEART: &str = "af_heart";
+
+/// Required asset files under `<models_dir>/nspeech/`, paired with the
+/// registry entry that provides each one (for the download hint).
+#[cfg(feature = "nspeech")]
+const REQUIRED_FILES: [(&str, &str); 10] = [
+    ("moonshine_q8_0.gguf", "nspeech-moonshine"),
+    ("moonshine-config.json", "nspeech-moonshine-config"),
+    ("moonshine-tokenizer.json", "nspeech-moonshine-tokenizer"),
+    ("kokoro_q8_0.gguf", "nspeech-kokoro"),
+    ("kokoro-config.json", "nspeech-kokoro-config"),
+    (
+        "kokoro-af_heart.safetensors",
+        "nspeech-kokoro-voice-af-heart",
+    ),
+    ("us_gold.json", "nspeech-us-gold"),
+    ("us_silver.json", "nspeech-us-silver"),
+    ("vad16_q8_0.gguf", "nspeech-silero-vad"),
+    ("vad16.config.json.zst", "nspeech-silero-vad-config"),
+];
+
+/// Resolve `<models_dir>/nspeech/`, erroring on the first missing file.
+#[cfg(feature = "nspeech")]
+fn resolve_assets(models_dir: &Path) -> Result<PathBuf, EngineError> {
+    let dir = models_dir.join("nspeech");
+    for (file, registry_name) in REQUIRED_FILES {
+        let path = dir.join(file);
+        if !path.is_file() {
+            return Err(EngineError::Model(format!(
+                "missing NSpeech model file {}: run `oris models download {}`",
+                path.display(),
+                registry_name
+            )));
+        }
+    }
+    Ok(dir)
+}
+
+#[cfg(any(feature = "nspeech", test))]
+fn check_voice(voice: &str) -> Result<(), EngineError> {
+    if voice == VOICE_AF_HEART {
+        Ok(())
+    } else {
+        Err(EngineError::UnknownVoice(format!(
+            "unknown voice {voice:?}: nspeech engine offers [{VOICE_AF_HEART}]"
+        )))
+    }
+}
+
+/// NSpeech engine (Moonshine STT + Kokoro TTS). Without the `nspeech`
+/// feature this is a stub: [`NspeechEngine::load`] always fails and
+/// the trait methods return [`EngineError::Unsupported`].
+pub struct NspeechEngine {
+    #[cfg(feature = "nspeech")]
+    moonshine: MoonshineModel,
+    #[cfg(feature = "nspeech")]
+    kokoro: KokoroModel,
+    #[cfg(feature = "nspeech")]
+    phonemizer: Phonemizer,
+    #[cfg(feature = "nspeech")]
+    voice_path: PathBuf,
+}
+
+impl NspeechEngine {
+    /// Load Moonshine + Kokoro from `<models_dir>/nspeech/`.
+    /// `threads` must be positive; it is published to
+    /// `RAYON_NUM_THREADS` before the first rayon-backed call (see
+    /// the module docs for the once-per-process caveat).
+    pub fn load(models_dir: &Path, threads: i32) -> Result<Self, EngineError> {
+        if threads <= 0 {
+            return Err(EngineError::Model(format!(
+                "threads must be positive, got {threads}"
+            )));
+        }
+        #[cfg(not(feature = "nspeech"))]
+        {
+            let _ = models_dir;
+            Err(EngineError::Model(
+                "nspeech engine requires the `nspeech` Cargo feature; \
+                 rebuild with `--features nspeech`"
+                    .into(),
+            ))
+        }
+        #[cfg(feature = "nspeech")]
+        {
+            // SAFETY: `load` runs once at startup, before the engine
+            // serves requests; this is the only `RAYON_NUM_THREADS`
+            // write in the process.
+            unsafe {
+                std::env::set_var("RAYON_NUM_THREADS", threads.to_string());
+            }
+
+            let assets = resolve_assets(models_dir)?;
+            let device =
+                speech::parakeet::get_device().map_err(|e| EngineError::Model(e.to_string()))?;
+
+            let moonshine = MoonshineModel::load_from_gguf_mmap(&assets, &device)
+                .map_err(|e| EngineError::Model(e.to_string()))?;
+
+            let config_json = std::fs::read_to_string(assets.join("kokoro-config.json"))
+                .map_err(|e| EngineError::Model(e.to_string()))?;
+            let config = KokoroConfig::from_json(&config_json)
+                .map_err(|e| EngineError::Model(e.to_string()))?;
+            let kokoro =
+                KokoroModel::load_gguf(&assets.join("kokoro_q8_0.gguf"), config.clone(), &device)
+                    .map_err(|e| EngineError::Model(e.to_string()))?;
+
+            let gold_json = std::fs::read_to_string(assets.join("us_gold.json"))
+                .map_err(|e| EngineError::Model(e.to_string()))?;
+            let silver_json = std::fs::read_to_string(assets.join("us_silver.json"))
+                .map_err(|e| EngineError::Model(e.to_string()))?;
+            let phonemizer = Phonemizer::new(&gold_json, &silver_json, &config.vocab)
+                .map_err(|e| EngineError::Model(e.to_string()))?;
+
+            Ok(Self {
+                moonshine,
+                kokoro,
+                phonemizer,
+                voice_path: assets.join("kokoro-af_heart.safetensors"),
+            })
+        }
+    }
+}
+
+impl Engine for NspeechEngine {
+    fn name(&self) -> &str {
+        "nspeech"
+    }
+
+    fn info(&self) -> EngineInfo {
+        EngineInfo {
+            stt_sample_rate: 16_000,
+            tts_sample_rate: Some(24_000),
+            streaming_stt: true,
+        }
+    }
+
+    fn voices(&self) -> Vec<VoiceInfo> {
+        vec![VoiceInfo {
+            id: VOICE_AF_HEART.into(),
+            name: VOICE_AF_HEART.into(),
+        }]
+    }
+
+    fn transcribe(
+        &self,
+        audio: &Audio16kMono,
+        _opts: &TranscribeOpts,
+    ) -> Result<Transcript, EngineError> {
+        #[cfg(not(feature = "nspeech"))]
+        {
+            let _ = audio;
+            Err(EngineError::Unsupported(
+                "nspeech feature not enabled".into(),
+            ))
+        }
+        #[cfg(feature = "nspeech")]
+        {
+            if audio.samples.is_empty() {
+                return Err(EngineError::InvalidAudio("empty audio".into()));
+            }
+            let device = speech::parakeet::get_device()
+                .map_err(|e| EngineError::Inference(e.to_string()))?;
+            let start = Instant::now();
+            let text = self
+                .moonshine
+                .transcribe(&audio.samples, &device)
+                .map_err(|e| EngineError::Inference(e.to_string()))?;
+            Ok(Transcript {
+                text,
+                engine_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+    }
+
+    fn synthesize(
+        &self,
+        text: &str,
+        voice: &str,
+        opts: &SynthOpts,
+    ) -> Result<SynthAudio, EngineError> {
+        #[cfg(not(feature = "nspeech"))]
+        {
+            let _ = (text, voice, opts);
+            Err(EngineError::Unsupported(
+                "nspeech feature not enabled".into(),
+            ))
+        }
+        #[cfg(feature = "nspeech")]
+        {
+            check_voice(voice)?;
+            if text.trim().is_empty() {
+                return Err(EngineError::Inference("empty text".into()));
+            }
+            if !opts.speed.is_finite() || opts.speed <= 0.0 {
+                return Err(EngineError::Inference(format!(
+                    "invalid speed {}",
+                    opts.speed
+                )));
+            }
+            let tokens = self.phonemizer.phonemize(text);
+            if tokens.is_empty() {
+                return Err(EngineError::Inference(
+                    "no valid tokens produced from text".into(),
+                ));
+            }
+            let device = speech::parakeet::get_device()
+                .map_err(|e| EngineError::Inference(e.to_string()))?;
+            let style = KokoroModel::load_voice(&self.voice_path, tokens.len() + 2, &device)
+                .map_err(|e| EngineError::Inference(e.to_string()))?;
+            let samples = self
+                .kokoro
+                .synthesize(&tokens, &style, opts.speed)
+                .map_err(|e| EngineError::Inference(e.to_string()))?;
+            if samples.is_empty() {
+                return Err(EngineError::Inference("synthesis produced no audio".into()));
+            }
+            Ok(SynthAudio {
+                samples,
+                sample_rate: 24_000,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_rejects_non_positive_threads() {
+        for threads in [0, -1] {
+            let err = NspeechEngine::load(Path::new("/nonexistent/oris-test-models"), threads)
+                .err()
+                .expect("must fail");
+            assert!(matches!(err, EngineError::Model(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn only_af_heart_voice_is_accepted() {
+        assert!(check_voice(VOICE_AF_HEART).is_ok());
+        for voice in ["", "af_bella", "AF_HEART", "no-such-voice"] {
+            let err = check_voice(voice).expect_err("must fail");
+            assert!(matches!(err, EngineError::UnknownVoice(_)), "{err}");
+        }
+    }
+
+    #[cfg(feature = "nspeech")]
+    #[test]
+    fn load_missing_models_names_file_and_download_hint() {
+        let err = NspeechEngine::load(Path::new("/nonexistent/oris-test-models"), 4)
+            .err()
+            .expect("must fail");
+        let EngineError::Model(msg) = err else {
+            panic!("expected Model error, got {err}");
+        };
+        assert!(msg.contains("moonshine_q8_0.gguf"), "{msg}");
+        assert!(
+            msg.contains("oris models download nspeech-moonshine"),
+            "{msg}"
+        );
+    }
+
+    #[cfg(not(feature = "nspeech"))]
+    #[test]
+    fn load_without_feature_fails_with_rebuild_hint() {
+        let err = NspeechEngine::load(Path::new("/nonexistent/oris-test-models"), 4)
+            .err()
+            .expect("must fail");
+        let EngineError::Model(msg) = err else {
+            panic!("expected Model error, got {err}");
+        };
+        assert!(msg.contains("--features nspeech"), "{msg}");
+    }
+
+    #[cfg(not(feature = "nspeech"))]
+    #[test]
+    fn stub_engine_reports_unsupported() {
+        let engine = NspeechEngine {};
+        assert_eq!(engine.name(), "nspeech");
+        let err = engine
+            .transcribe(
+                &Audio16kMono { samples: vec![0.0] },
+                &TranscribeOpts::default(),
+            )
+            .expect_err("must fail");
+        assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+        let err = engine
+            .synthesize("hello", VOICE_AF_HEART, &SynthOpts::default())
+            .expect_err("must fail");
+        assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+    }
+}
