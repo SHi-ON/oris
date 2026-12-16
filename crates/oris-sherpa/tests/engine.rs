@@ -27,19 +27,32 @@ fn read_wav_16k(path: &Path) -> Audio16kMono {
     let spec = reader.spec();
     assert_eq!(spec.sample_rate, 16000, "fixture must be 16 kHz: {path:?}");
     assert_eq!(spec.channels, 1, "fixture must be mono: {path:?}");
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Int if spec.bits_per_sample == 16 => reader
-            .samples::<i16>()
-            .map(|s| s.expect("sample") as f32 / i16::MAX as f32)
-            .collect(),
-        hound::SampleFormat::Int => reader
+    let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 8) => reader
             .samples::<i32>()
-            .map(|s| s.expect("sample") as f32 / i32::MAX as f32)
+            .map(|s| s.expect("sample") as f32 / 128.0)
             .collect(),
-        hound::SampleFormat::Float => reader
+        (hound::SampleFormat::Int, 16) => reader
+            .samples::<i32>()
+            .map(|s| s.expect("sample") as f32 / 32_768.0)
+            .collect(),
+        (hound::SampleFormat::Int, 24) => reader
+            .samples::<i32>()
+            .map(|s| s.expect("sample") as f32 / 8_388_608.0)
+            .collect(),
+        (hound::SampleFormat::Int, 32) => reader
+            .samples::<i32>()
+            .map(|s| s.expect("sample") as f32 / 2_147_483_648.0)
+            .collect(),
+        (hound::SampleFormat::Float, 32) => reader
             .samples::<f32>()
             .map(|s| s.expect("sample"))
             .collect(),
+        (format, bits) => panic!(
+            "unsupported WAV format {format:?} with {bits} bits per sample in {path:?}: \
+             only 8/16/24/32-bit integer and 32-bit float WAV are supported \
+             (float64 WAV is rejected)"
+        ),
     };
     Audio16kMono { samples }
 }
