@@ -86,7 +86,9 @@ struct CommonBenchArgs {
 pub struct EngineBenchArgs {
     #[command(flatten)]
     common: CommonBenchArgs,
-    /// Engine thread counts, comma-separated.
+    /// Engine thread counts, comma-separated. With the nspeech engine,
+    /// the rayon pool is built once per process at the first load's
+    /// thread count, so use one threads value per invocation.
     #[arg(long, default_value = "1,2,4,6,12")]
     threads: String,
 }
@@ -1155,6 +1157,23 @@ fn build_cell(spec: &CellSpec<'_>, raw: Vec<RawRep>) -> Cell {
 // Engine mode
 // ---------------------------------------------------------------------------
 
+/// Reword an NSpeech load failure from the once-per-process rayon pool
+/// (a second load with a different thread count in the same process)
+/// into bench guidance: one invocation per thread count.
+#[cfg(any(feature = "nspeech", test))]
+fn nspeech_pool_once_hint(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("pool") && lower.contains("already initialized") {
+        Some(format!(
+            "{message}; the nspeech rayon thread pool is built once per \
+             process with the first load's thread count, so run one \
+             `oris bench` invocation per --threads value"
+        ))
+    } else {
+        None
+    }
+}
+
 fn load_engine(
     engine: EngineArg,
     kind: BenchKind,
@@ -1190,7 +1209,10 @@ fn load_engine(
                 // sized once per process from the first load's threads.
                 oris_nspeech::NspeechEngine::load(models_dir, threads)
                     .map(|e| Box::new(e) as Box<dyn Engine>)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| {
+                        let message = e.to_string();
+                        nspeech_pool_once_hint(&message).unwrap_or(message)
+                    })
             }
             #[cfg(not(feature = "nspeech"))]
             {
@@ -2032,6 +2054,18 @@ mod tests {
             wav_bytes: Some(10),
             failed: false,
         }
+    }
+
+    #[test]
+    fn nspeech_pool_once_hint_matches_pool_errors_only() {
+        let pool_error = "rayon thread pool already initialized with 4 threads; \
+                          cannot load the nspeech engine with 8 threads in the same process";
+        let hint = nspeech_pool_once_hint(pool_error).expect("pool error gets a hint");
+        assert!(hint.contains("one `oris bench` invocation per --threads value"));
+        assert!(
+            nspeech_pool_once_hint("rayon global thread pool was already initialized").is_some()
+        );
+        assert!(nspeech_pool_once_hint("model file not found: moonshine_q8_0.gguf").is_none());
     }
 
     #[test]
