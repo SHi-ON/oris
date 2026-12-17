@@ -790,7 +790,7 @@ mod tests {
 
         let err = download_error(info, ureq::Error::StatusCode(500));
         let msg = err.to_string();
-        assert!(!msg.contains("assets-v1"), "{msg}");
+        assert!(!msg.contains("no model files were written"), "{msg}");
     }
 
     #[test]
