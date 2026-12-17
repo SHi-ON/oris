@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use oris_core::{
     Audio16kMono, Engine, EngineError, EngineInfo, SynthAudio, SynthOpts, TranscribeOpts,
-    Transcript, VoiceInfo,
+    Transcript, VoiceInfo, WordTiming,
 };
 use sherpa_onnx::{
     OfflineModelConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineWhisperModelConfig,
@@ -33,6 +33,75 @@ const SUBDIRS: [&str; 2] = ["sherpa-whisper-tiny-en", "sherpa-onnx-whisper-tiny.
 
 pub struct SherpaStt {
     recognizer: OfflineRecognizer,
+}
+
+fn sec_to_ms(sec: f32, cap_ms: u64) -> u64 {
+    if !sec.is_finite() || sec <= 0.0 {
+        return 0;
+    }
+    ((sec as f64 * 1_000.0).round() as u64).min(cap_ms)
+}
+
+fn is_special_token(token: &str) -> bool {
+    let t = token.trim();
+    t.starts_with("<|") && t.ends_with("|>")
+}
+
+/// Group sherpa token timings (seconds, aligned with `tokens`) into
+/// word timings (ms): a new word starts at a token beginning with
+/// whitespace (or the first token); subword continuations append.
+/// A word's end is its last token's start+duration when durations
+/// are aligned, else the next token's start, else the audio end.
+/// Special tokens (`<|...|>`) are dropped but still bound the
+/// previous word's end. All times clamp to `[0, audio_ms]`.
+fn word_timings_from_tokens(
+    tokens: &[String],
+    timestamps: &[f32],
+    durations: Option<&[f32]>,
+    audio_ms: u64,
+) -> Vec<WordTiming> {
+    let durations = durations.filter(|d| d.len() == tokens.len());
+    // Token end (ms) before clamping to word boundaries.
+    let token_end = |i: usize| -> u64 {
+        let start = sec_to_ms(timestamps.get(i).copied().unwrap_or(0.0), audio_ms);
+        match durations {
+            Some(d) if d[i].is_finite() && d[i] > 0.0 => {
+                let end = (timestamps[i] as f64 + d[i] as f64) * 1_000.0;
+                (end.round() as u64).min(audio_ms).max(start)
+            }
+            _ => match timestamps.get(i + 1) {
+                Some(next) => sec_to_ms(*next, audio_ms).max(start),
+                None => audio_ms.max(start),
+            },
+        }
+    };
+    let mut words: Vec<WordTiming> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if i >= timestamps.len() || is_special_token(token) {
+            continue;
+        }
+        let start_ms = sec_to_ms(timestamps[i], audio_ms);
+        let starts_new = token.starts_with(|c: char| c.is_whitespace()) || words.is_empty();
+        if starts_new {
+            words.push(WordTiming {
+                word: token.trim_start().to_string(),
+                start_ms,
+                end_ms: token_end(i),
+            });
+        } else {
+            let w = words.last_mut().expect("non-empty checked above");
+            w.word.push_str(token);
+            w.end_ms = token_end(i);
+        }
+    }
+    words.retain(|w| !w.word.trim().is_empty() && !is_special_token(&w.word));
+    for w in &mut words {
+        w.word = w.word.trim().to_string();
+        if w.end_ms < w.start_ms {
+            w.end_ms = w.start_ms;
+        }
+    }
+    words
 }
 
 fn path_string(path: &Path) -> Result<String, EngineError> {
@@ -83,6 +152,17 @@ impl SherpaStt {
                     decoder: Some(p(DECODER)?),
                     language: Some("en".into()),
                     task: Some("transcribe".into()),
+                    // Token timestamps populate
+                    // `OfflineRecognizerResult::timestamps` (seconds,
+                    // aligned with `tokens`); segment timestamps stay
+                    // off. NOTE: the shipped tiny.en int8 export has
+                    // no cross-attention outputs, so sherpa warns and
+                    // returns empty timestamps for it (verified live
+                    // on 0.wav); words then stay empty and subtitle
+                    // callers use the streaming fallback or fail
+                    // honestly. An attention-exported whisper model
+                    // would populate these with no code change.
+                    enable_token_timestamps: true,
                     ..Default::default()
                 },
                 tokens: Some(p(TOKENS)?),
@@ -138,13 +218,22 @@ impl Engine for SherpaStt {
         let stream = self.recognizer.create_stream();
         stream.accept_waveform(16000, &audio.samples);
         self.recognizer.decode(&stream);
-        let text = stream
+        let result = stream
             .get_result()
-            .map(|r| r.text.trim().to_string())
             .ok_or_else(|| EngineError::Inference("recognizer returned no result".into()))?;
+        let text = result.text.trim().to_string();
+        let audio_ms = (audio.samples.len() as u64 * 1_000) / 16_000;
+        let words = match &result.timestamps {
+            Some(ts) if !result.tokens.is_empty() && !ts.is_empty() => {
+                word_timings_from_tokens(&result.tokens, ts, result.durations.as_deref(), audio_ms)
+            }
+            _ => Vec::new(),
+        };
         Ok(Transcript {
             text,
             engine_ms: start.elapsed().as_millis() as u64,
+            words,
+            segments: Vec::new(),
         })
     }
 
@@ -171,6 +260,42 @@ mod tests {
         let msg = err.to_string();
         assert!(matches!(err, EngineError::Model(_)), "{msg}");
         assert!(msg.contains("/nonexistent/oris-test-models"), "{msg}");
+    }
+
+    #[test]
+    fn word_timings_group_subwords_and_use_next_start_as_end() {
+        let tokens: Vec<String> = [" After", " early", " night", "fall", ","]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let ts = [0.24, 0.50, 0.90, 1.10, 1.30];
+        let words = word_timings_from_tokens(&tokens, &ts, None, 2_000);
+        assert_eq!(words.len(), 3, "{words:?}");
+        assert_eq!(words[0].word, "After");
+        assert_eq!((words[0].start_ms, words[0].end_ms), (240, 500));
+        // "," is a subword continuation of "nightfall".
+        assert_eq!(words[2].word, "nightfall,");
+        assert_eq!((words[2].start_ms, words[2].end_ms), (900, 2_000));
+    }
+
+    #[test]
+    fn word_timings_prefer_durations_and_drop_special_tokens() {
+        let tokens: Vec<String> = ["<|startoftranscript|>", " Hello", "<|endoftext|>"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let ts = [0.0, 0.10, 0.90];
+        let durations = [0.0, 0.40, 0.0];
+        let words = word_timings_from_tokens(&tokens, &ts, Some(&durations), 1_000);
+        assert_eq!(words.len(), 1, "{words:?}");
+        assert_eq!(words[0].word, "Hello");
+        assert_eq!((words[0].start_ms, words[0].end_ms), (100, 500));
+    }
+
+    #[test]
+    fn word_timings_empty_without_timestamps() {
+        let tokens = vec![" Hello".to_string()];
+        assert!(word_timings_from_tokens(&tokens, &[], None, 1_000).is_empty());
     }
 
     #[test]

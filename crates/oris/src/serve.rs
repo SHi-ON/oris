@@ -28,8 +28,9 @@ use axum::{
 use clap::{Args, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use oris_core::{
-    Audio16kMono, Engine, EngineError, StreamEvent, StreamSttOpts, SynthOpts, TranscribeOpts,
-    models, split_sentences,
+    Audio16kMono, Engine, EngineError, SegmentTiming, StreamEvent, StreamSttOpts, SynthOpts,
+    TranscribeOpts, Transcript, models, split_sentences,
+    subtitles::{cues_from_segments, cues_from_words, format_srt, format_vtt},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -482,10 +483,10 @@ async fn transcriptions(
         }
     }
     let format = response_format.as_deref().unwrap_or("json");
-    if !matches!(format, "json" | "verbose_json" | "text") {
+    if !matches!(format, "json" | "verbose_json" | "text" | "srt" | "vtt") {
         return Err(ApiError::bad_request(format!(
             "unsupported response_format `{format}`: expected one of \
-             `json`, `verbose_json`, `text`"
+             `json`, `verbose_json`, `text`, `srt`, `vtt`"
         )));
     }
     let bytes =
@@ -504,6 +505,13 @@ async fn transcriptions(
         )));
     }
 
+    // Subtitle formats may need the audio again for the streaming
+    // fallback after the (moving) transcribe closure consumes it.
+    let subtitle_samples: Option<Vec<f32>> = if matches!(format, "srt" | "vtt") {
+        Some(audio.samples.clone())
+    } else {
+        None
+    };
     let _permit = acquire_engine_permit(&state)?;
     let engine = state.engine.clone();
     let opts = TranscribeOpts { language };
@@ -517,15 +525,142 @@ async fn transcriptions(
             transcript.text,
         )
             .into_response()),
-        "verbose_json" => Ok(Json(json!({
-            "text": transcript.text,
-            "language": "en",
-            "duration": duration_secs,
-            "words": [],
-            "segments": [],
-        }))
-        .into_response()),
+        "verbose_json" => Ok(Json(verbose_json(&transcript, duration_secs)).into_response()),
+        "srt" | "vtt" => {
+            let cues = subtitle_cues(
+                &state,
+                &transcript,
+                subtitle_samples.as_deref().unwrap_or(&[]),
+                format,
+            )
+            .await?;
+            let (body, content_type) = if format == "srt" {
+                (format_srt(&cues), "text/plain; charset=utf-8")
+            } else {
+                (format_vtt(&cues), "text/vtt; charset=utf-8")
+            };
+            Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
+        }
         _ => Ok(Json(json!({ "text": transcript.text })).into_response()),
+    }
+}
+
+/// Verbose JSON body: timings only when the engine supplied them
+/// (segments derived from words when the engine gave words alone);
+/// empty arrays when it supplied none -- never fabricated.
+fn verbose_json(transcript: &Transcript, duration_secs: f64) -> Value {
+    let words: Vec<Value> = transcript
+        .words
+        .iter()
+        .map(|w| {
+            json!({
+                "word": w.word,
+                "start": w.start_ms as f64 / 1_000.0,
+                "end": w.end_ms as f64 / 1_000.0,
+            })
+        })
+        .collect();
+    let segments: Vec<Value> = transcript_segments(transcript)
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            json!({
+                "id": i,
+                "seek": s.start_ms as f64 / 1_000.0,
+                "start": s.start_ms as f64 / 1_000.0,
+                "end": s.end_ms as f64 / 1_000.0,
+                "text": s.text,
+            })
+        })
+        .collect();
+    json!({
+        "text": transcript.text,
+        "language": "en",
+        "duration": duration_secs,
+        "words": words,
+        "segments": segments,
+    })
+}
+
+/// Segment timings for a transcript: its own segments when present,
+/// else cues derived from its words re-shaped as segments.
+fn transcript_segments(transcript: &Transcript) -> Vec<SegmentTiming> {
+    if !transcript.segments.is_empty() {
+        return transcript.segments.clone();
+    }
+    cues_from_words(&transcript.words)
+        .into_iter()
+        .map(|c| SegmentTiming {
+            text: c.text,
+            start_ms: c.start_ms,
+            end_ms: c.end_ms,
+        })
+        .collect()
+}
+
+/// Cues for `srt`/`vtt`: engine segments first, then word-derived
+/// cues, then (when the batch result carries no timings) the
+/// segment finals of a streaming session driven over the same
+/// audio. No timings anywhere is a 400 naming the limitation.
+async fn subtitle_cues(
+    state: &AppState,
+    transcript: &Transcript,
+    samples: &[f32],
+    format: &str,
+) -> Result<Vec<oris_core::subtitles::SubtitleCue>, ApiError> {
+    if !transcript.segments.is_empty() {
+        return Ok(cues_from_segments(&transcript.segments));
+    }
+    if !transcript.words.is_empty() {
+        return Ok(cues_from_words(&transcript.words));
+    }
+    let engine = state.engine.clone();
+    let samples = samples.to_vec();
+    let segments =
+        tokio::task::spawn_blocking(move || -> Result<Vec<SegmentTiming>, EngineError> {
+            let mut session = engine.start_stt_stream(&StreamSttOpts::default())?;
+            let mut out: Vec<SegmentTiming> = Vec::new();
+            let mut collect = |events: Vec<StreamEvent>| {
+                for ev in events {
+                    if let StreamEvent::Final {
+                        text,
+                        start_ms,
+                        end_ms,
+                        ..
+                    } = ev
+                        && !text.trim().is_empty()
+                    {
+                        out.push(SegmentTiming {
+                            text: text.trim().to_string(),
+                            start_ms,
+                            end_ms,
+                        });
+                    }
+                }
+            };
+            for chunk in samples.chunks(1_600) {
+                collect(session.push(chunk)?);
+            }
+            collect(session.finish()?);
+            Ok(out)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("subtitle streaming task failed: {e}")))?;
+    match segments {
+        Ok(segs) if !segs.is_empty() => Ok(cues_from_segments(&segs)),
+        Ok(_) => Err(ApiError::bad_request(format!(
+            "response_format `{format}` unavailable: engine `{}` provided no \
+             word/segment timestamps in batch transcription and its streaming \
+             session produced no final segments for this audio",
+            state.engine_name
+        ))),
+        Err(EngineError::Unsupported(msg)) => Err(ApiError::bad_request(format!(
+            "response_format `{format}` unavailable: engine `{}` provided no \
+             word/segment timestamps in batch transcription and has no \
+             streaming-STT fallback ({msg})",
+            state.engine_name
+        ))),
+        Err(e) => Err(ApiError::from(e)),
     }
 }
 
@@ -1996,7 +2131,12 @@ mod tests {
                 Some(language) => format!("hello from stub ({language})"),
                 None => "hello from stub".to_string(),
             };
-            Ok(Transcript { text, engine_ms: 1 })
+            Ok(Transcript {
+                text,
+                engine_ms: 1,
+                words: Vec::new(),
+                segments: Vec::new(),
+            })
         }
         fn synthesize(
             &self,
@@ -2568,6 +2708,8 @@ mod tests {
         );
         assert_eq!(resp, b"hello from stub");
 
+        // `srt` is accepted as a format, but the plain stub supplies
+        // no timings and no streaming fallback: honest 400.
         let (boundary, body) =
             multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("response_format", "srt")]);
         let (status, _, resp) = send(router(true), transcribe_request(&boundary, body)).await;
@@ -2575,9 +2717,146 @@ mod tests {
         let v: Value = serde_json::from_slice(&resp).unwrap();
         let msg = v["error"]["message"].as_str().unwrap();
         assert!(
-            msg.contains("verbose_json") && msg.contains("`text`"),
+            msg.contains("`srt`") && msg.contains("no word/segment timestamps"),
             "{msg}"
         );
+    }
+
+    /// Stub whose batch transcript carries word timings.
+    struct TimedStubEngine;
+
+    impl Engine for TimedStubEngine {
+        fn name(&self) -> &str {
+            "timed-stub"
+        }
+        fn info(&self) -> EngineInfo {
+            EngineInfo {
+                stt_sample_rate: 16_000,
+                tts_sample_rate: None,
+                streaming_stt: false,
+            }
+        }
+        fn voices(&self) -> Vec<VoiceInfo> {
+            Vec::new()
+        }
+        fn transcribe(
+            &self,
+            _audio: &Audio16kMono,
+            _opts: &TranscribeOpts,
+        ) -> Result<Transcript, EngineError> {
+            use oris_core::WordTiming;
+            Ok(Transcript {
+                text: "Hello world. Next cue".into(),
+                engine_ms: 1,
+                words: vec![
+                    WordTiming {
+                        word: "Hello".into(),
+                        start_ms: 0,
+                        end_ms: 400,
+                    },
+                    WordTiming {
+                        word: "world.".into(),
+                        start_ms: 400,
+                        end_ms: 900,
+                    },
+                    WordTiming {
+                        word: "Next".into(),
+                        start_ms: 1_200,
+                        end_ms: 1_500,
+                    },
+                    WordTiming {
+                        word: "cue".into(),
+                        start_ms: 1_500,
+                        end_ms: 2_000,
+                    },
+                ],
+                segments: Vec::new(),
+            })
+        }
+        fn synthesize(
+            &self,
+            _text: &str,
+            _voice: &str,
+            _opts: &SynthOpts,
+        ) -> Result<SynthAudio, EngineError> {
+            Err(EngineError::Unsupported("timed stub is STT-only".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn transcribe_srt_and_vtt_from_word_timings() {
+        let app = build_router(AppState::new(
+            Arc::new(TimedStubEngine),
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let (boundary, body) =
+            multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("response_format", "srt")]);
+        let (status, headers, resp) = send(app.clone(), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .contains("text/plain"),
+            "{headers:?}"
+        );
+        assert_eq!(
+            resp,
+            b"1\n00:00:00,000 --> 00:00:00,900\nHello world.\n\n\
+              2\n00:00:01,200 --> 00:00:02,000\nNext cue\n\n"
+        );
+
+        let (boundary, body) =
+            multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("response_format", "vtt")]);
+        let (status, headers, resp) = send(app, transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .contains("text/vtt"),
+            "{headers:?}"
+        );
+        assert_eq!(
+            resp,
+            b"WEBVTT\n\n00:00:00.000 --> 00:00:00.900\nHello world.\n\n\
+              00:00:01.200 --> 00:00:02.000\nNext cue\n\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcribe_srt_falls_back_to_streaming_finals() {
+        // StubStreamEngine's batch transcript has no timings, but its
+        // streaming session finals do (0..100ms for the 0.1s fixture).
+        let (boundary, body) =
+            multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("response_format", "srt")]);
+        let (status, _, resp) =
+            send(stream_router(true), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            resp,
+            b"1\n00:00:00,000 --> 00:00:00,100\nhello from stub stream\n\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcribe_verbose_json_populates_word_timings() {
+        let app = build_router(AppState::new(
+            Arc::new(TimedStubEngine),
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let (boundary, body) = multipart_wav_with_fields(
+            &wav_bytes(16_000, 1, 1_600),
+            &[("response_format", "verbose_json")],
+        );
+        let (status, _, resp) = send(app, transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(v["words"][0]["word"], "Hello");
+        assert_eq!(v["words"][1]["end"], 0.9);
+        assert_eq!(v["segments"].as_array().unwrap().len(), 2);
+        assert_eq!(v["segments"][0]["text"], "Hello world.");
+        assert_eq!(v["segments"][1]["start"], 1.2);
     }
 
     #[tokio::test]
@@ -3150,6 +3429,8 @@ mod tests {
             Ok(Transcript {
                 text: "hello from stub".into(),
                 engine_ms: 1,
+                words: Vec::new(),
+                segments: Vec::new(),
             })
         }
         fn synthesize(

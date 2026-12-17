@@ -34,11 +34,34 @@ pub struct TranscribeOpts {
     pub language: Option<String>,
 }
 
-/// Result of one transcription.
+/// One word with audio-clock timings (milliseconds). Engines that
+/// cannot supply timings (e.g. nspeech batch) leave
+/// [`Transcript::words`] empty rather than fabricating times.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordTiming {
+    pub word: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// One segment with audio-clock timings (milliseconds). See
+/// [`WordTiming`] for the empty-means-unavailable contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentTiming {
+    pub text: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Result of one transcription. `words`/`segments` are empty when
+/// the engine provides no timings for this request; they are never
+/// synthesized from the text alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transcript {
     pub text: String,
     pub engine_ms: u64,
+    pub words: Vec<WordTiming>,
+    pub segments: Vec<SegmentTiming>,
 }
 
 /// Synthesized f32 audio at [`SynthAudio::sample_rate`].

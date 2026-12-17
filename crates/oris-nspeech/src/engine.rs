@@ -304,9 +304,15 @@ impl Engine for NspeechEngine {
                 .moonshine
                 .transcribe(&audio.samples, &device)
                 .map_err(|e| EngineError::Inference(e.to_string()))?;
+            // Batch `MoonshineModel::transcribe` returns bare text:
+            // no word/segment timestamps exist on this path, so both
+            // vecs stay empty (subtitle callers fall back to the
+            // streaming session's segment finals, or fail honestly).
             Ok(Transcript {
                 text,
                 engine_ms: start.elapsed().as_millis() as u64,
+                words: Vec::new(),
+                segments: Vec::new(),
             })
         }
     }
