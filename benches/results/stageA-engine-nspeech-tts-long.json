@@ -1,0 +1,397 @@
+{
+  "schema_version": 1,
+  "tool": {
+    "name": "oris bench",
+    "version": "0.1.0",
+    "git_sha": "unknown"
+  },
+  "created_at_utc": "2026-12-17T01:57:47Z",
+  "host": {
+    "cpu_model": "AMD Ryzen 5 3600X 6-Core Processor",
+    "logical_cpus": 12,
+    "ram_gib": 62.68364715576172
+  },
+  "fixtures": [
+    {
+      "id": "long",
+      "sha256": "73472d9773be6f5fea82a40ef22746755345a707ea6cddac0e77e86e56364d59",
+      "duration_s": 0.0,
+      "sample_rate": 0,
+      "channels": 0
+    }
+  ],
+  "run_config": {
+    "warmup_reps": 3,
+    "measured_reps": 5,
+    "threads_sweep": [
+      1
+    ],
+    "concurrency_sweep": []
+  },
+  "cells": [
+    {
+      "backend": "nspeech",
+      "model": {
+        "name": "nspeech-kokoro",
+        "sha256": "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853"
+      },
+      "kind": "tts",
+      "mode": "engine",
+      "fixture_id": "long",
+      "threads": 1,
+      "concurrency": 1,
+      "streaming": false,
+      "cold_start_ms": 2996.341793,
+      "idle_rss_mib": 1342.68359375,
+      "peak_rss_mib": 2380.33203125,
+      "host": {
+        "loadavg_before": 6.48,
+        "loadavg_after": 7.81,
+        "host_polluted": true
+      },
+      "n_valid": 5,
+      "n_invalid": 0,
+      "latency_ms": {
+        "mean": 48096.257088599996,
+        "p50": 47915.978943,
+        "p95": 49197.013376999996,
+        "min": 47453.838096,
+        "max": 49197.013376999996
+      },
+      "engine_ms": null,
+      "http_overhead_ms": null,
+      "ttfa_ms": {
+        "mean": 48096.257088599996,
+        "p50": 47915.978943,
+        "p95": 49197.013376999996,
+        "min": 47453.838096,
+        "max": 49197.013376999996
+      },
+      "rtf": {
+        "p50": 2.1438916753020134,
+        "p95": 2.2012086522147647
+      },
+      "throughput": {
+        "audio_s_per_s": 0.4646931248481185,
+        "req_per_s": 0.020791638695665256,
+        "chars_per_s": 7.360240098265501,
+        "words_per_s": 1.2059150443485849
+      },
+      "reps": [
+        {
+          "i": 1,
+          "valid": true,
+          "latency_ms": 47583.844305,
+          "rtf": 2.129031065100671,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 2,
+          "valid": true,
+          "latency_ms": 48330.610722000005,
+          "rtf": 2.1624434327516777,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 3,
+          "valid": true,
+          "latency_ms": 49197.013376999996,
+          "rtf": 2.2012086522147647,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 4,
+          "valid": true,
+          "latency_ms": 47915.978943,
+          "rtf": 2.1438916753020134,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 5,
+          "valid": true,
+          "latency_ms": 47453.838096,
+          "rtf": 2.123214232483221,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        }
+      ]
+    },
+    {
+      "backend": "nspeech",
+      "model": {
+        "name": "nspeech-kokoro",
+        "sha256": "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853"
+      },
+      "kind": "tts",
+      "mode": "engine",
+      "fixture_id": "long",
+      "threads": 2,
+      "concurrency": 1,
+      "streaming": false,
+      "cold_start_ms": 3212.3458610000002,
+      "idle_rss_mib": 1342.67578125,
+      "peak_rss_mib": 2380.48046875,
+      "host": {
+        "loadavg_before": 7.81,
+        "loadavg_after": 8.98,
+        "host_polluted": true
+      },
+      "n_valid": 5,
+      "n_invalid": 0,
+      "latency_ms": {
+        "mean": 36255.9304872,
+        "p50": 36204.991286000004,
+        "p95": 36891.334932,
+        "min": 35845.01231,
+        "max": 36891.334932
+      },
+      "engine_ms": null,
+      "http_overhead_ms": null,
+      "ttfa_ms": {
+        "mean": 36255.9304872,
+        "p50": 36204.991286000004,
+        "p95": 36891.334932,
+        "min": 35845.01231,
+        "max": 36891.334932
+      },
+      "rtf": {
+        "p50": 1.619910124653244,
+        "p95": 1.6506190126174496
+      },
+      "throughput": {
+        "audio_s_per_s": 0.6164508729927803,
+        "req_per_s": 0.027581694541064,
+        "chars_per_s": 9.763919867536655,
+        "words_per_s": 1.599738283381712
+      },
+      "reps": [
+        {
+          "i": 1,
+          "valid": true,
+          "latency_ms": 36891.334932,
+          "rtf": 1.6506190126174496,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 2,
+          "valid": true,
+          "latency_ms": 36204.991286000004,
+          "rtf": 1.619910124653244,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 3,
+          "valid": true,
+          "latency_ms": 35845.01231,
+          "rtf": 1.6038036827740492,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 4,
+          "valid": true,
+          "latency_ms": 36250.65192800001,
+          "rtf": 1.6219531063982104,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 5,
+          "valid": true,
+          "latency_ms": 36087.66198,
+          "rtf": 1.6146604912751676,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        }
+      ]
+    },
+    {
+      "backend": "nspeech",
+      "model": {
+        "name": "nspeech-kokoro",
+        "sha256": "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853"
+      },
+      "kind": "tts",
+      "mode": "engine",
+      "fixture_id": "long",
+      "threads": 4,
+      "concurrency": 1,
+      "streaming": false,
+      "cold_start_ms": 3529.593773,
+      "idle_rss_mib": 1340.71875,
+      "peak_rss_mib": 2372.0703125,
+      "host": {
+        "loadavg_before": 5.72,
+        "loadavg_after": 7.2,
+        "host_polluted": true
+      },
+      "n_valid": 5,
+      "n_invalid": 0,
+      "latency_ms": {
+        "mean": 30989.725992400003,
+        "p50": 30967.877594,
+        "p95": 31380.724034,
+        "min": 30805.656207999997,
+        "max": 31380.724034
+      },
+      "engine_ms": null,
+      "http_overhead_ms": null,
+      "ttfa_ms": {
+        "mean": 30989.725992400003,
+        "p50": 30967.877594,
+        "p95": 31380.724034,
+        "min": 30805.656207999997,
+        "max": 31380.724034
+      },
+      "rtf": {
+        "p50": 1.3855873643847874,
+        "p95": 1.4040592408948545
+      },
+      "throughput": {
+        "audio_s_per_s": 0.7212067639927235,
+        "req_per_s": 0.03226875901533439,
+        "chars_per_s": 11.423140691428374,
+        "words_per_s": 1.8715880228893944
+      },
+      "reps": [
+        {
+          "i": 1,
+          "valid": true,
+          "latency_ms": 30820.868209,
+          "rtf": 1.3790097632662193,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 2,
+          "valid": true,
+          "latency_ms": 30805.656207999997,
+          "rtf": 1.378329136823266,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 3,
+          "valid": true,
+          "latency_ms": 30973.503917,
+          "rtf": 1.3858391014317673,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 4,
+          "valid": true,
+          "latency_ms": 30967.877594,
+          "rtf": 1.3855873643847874,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 5,
+          "valid": true,
+          "latency_ms": 31380.724034,
+          "rtf": 1.4040592408948545,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        }
+      ]
+    },
+    {
+      "backend": "nspeech",
+      "model": {
+        "name": "nspeech-kokoro",
+        "sha256": "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853"
+      },
+      "kind": "tts",
+      "mode": "engine",
+      "fixture_id": "long",
+      "threads": 6,
+      "concurrency": 1,
+      "streaming": false,
+      "cold_start_ms": 3158.785521,
+      "idle_rss_mib": 1345.0,
+      "peak_rss_mib": 2383.83984375,
+      "host": {
+        "loadavg_before": 7.2,
+        "loadavg_after": 7.14,
+        "host_polluted": true
+      },
+      "n_valid": 5,
+      "n_invalid": 0,
+      "latency_ms": {
+        "mean": 28637.8857912,
+        "p50": 28549.116457,
+        "p95": 29091.361469,
+        "min": 28407.979314999997,
+        "max": 29091.361469
+      },
+      "engine_ms": null,
+      "http_overhead_ms": null,
+      "ttfa_ms": {
+        "mean": 28637.8857912,
+        "p50": 28549.116457,
+        "p95": 29091.361469,
+        "min": 28407.979314999997,
+        "max": 29091.361469
+      },
+      "rtf": {
+        "p50": 1.277365389574944,
+        "p95": 1.301626911364653
+      },
+      "throughput": {
+        "audio_s_per_s": 0.7804347067711201,
+        "req_per_s": 0.03491877882644833,
+        "chars_per_s": 12.36124770456271,
+        "words_per_s": 2.025289171934003
+      },
+      "reps": [
+        {
+          "i": 1,
+          "valid": true,
+          "latency_ms": 29091.361469,
+          "rtf": 1.301626911364653,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 2,
+          "valid": true,
+          "latency_ms": 28608.526713,
+          "rtf": 1.280023566577181,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 3,
+          "valid": true,
+          "latency_ms": 28549.116457,
+          "rtf": 1.277365389574944,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 4,
+          "valid": true,
+          "latency_ms": 28532.445002,
+          "rtf": 1.2766194631767336,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        },
+        {
+          "i": 5,
+          "valid": true,
+          "latency_ms": 28407.979314999997,
+          "rtf": 1.2710505286353466,
+          "output_duration_s": 22.35,
+          "wav_bytes": 1072844
+        }
+      ]
+    }
+  ]
+}
