@@ -205,8 +205,7 @@ impl StreamSession {
             };
             let Some(device) = engine.device().map(|d| (*d).clone()) else {
                 return Err(EngineError::Unsupported(
-                    "nspeech streaming STT is not available: engine device is not loaded"
-                        .into(),
+                    "nspeech streaming STT is not available: engine device is not loaded".into(),
                 ));
             };
             let vad = SileroVad::load_from_gguf_mmap(engine.assets_dir(), &device)

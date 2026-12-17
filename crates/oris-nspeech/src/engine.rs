@@ -430,11 +430,7 @@ impl Engine for NspeechEngine {
     fn info(&self) -> EngineInfo {
         #[cfg(feature = "nspeech")]
         let (stt_rate, tts_rate, streaming, stt_available, tts_available) = (
-            if self.moonshine.is_some() {
-                16_000
-            } else {
-                0
-            },
+            if self.moonshine.is_some() { 16_000 } else { 0 },
             if self.kokoro.is_some() {
                 Some(24_000)
             } else {

@@ -10,6 +10,7 @@ use std::io::{Cursor, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -28,8 +29,8 @@ use axum::{
 use clap::{Args, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use oris_core::{
-    Audio16kMono, Engine, EngineError, SegmentTiming, StreamEvent, StreamSttOpts, SynthOpts,
-    TranscribeOpts, Transcript, models, split_sentences,
+    Audio16kMono, Engine, EngineError, EngineInfo, SegmentTiming, StreamEvent, StreamSttOpts,
+    StreamingSttSession, SynthOpts, TranscribeOpts, Transcript, VoiceInfo, models, split_sentences,
     subtitles::{cues_from_segments, cues_from_words, format_srt, format_vtt},
 };
 use serde::Deserialize;
@@ -200,6 +201,100 @@ impl AppState {
             max_stream_sessions: DEFAULT_MAX_STREAM_SESSIONS,
             stream_max_seconds: DEFAULT_STREAM_MAX_SECONDS,
             stream_session_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+/// Engine cell that starts empty and is filled once the startup load
+/// finishes. `run` binds and serves with this slot before loading so
+/// `/health` answers and `/health/ready` reports 503 during load,
+/// instead of the port refusing connections until the engine is up.
+/// Calls that arrive before the fill get an honest `Unsupported`
+/// naming the still-loading state; the ready flag gates the rest.
+struct EngineSlot {
+    name: &'static str,
+    inner: RwLock<Option<Arc<dyn Engine>>>,
+}
+
+impl EngineSlot {
+    fn new(engine: EngineArg) -> Self {
+        Self {
+            name: match engine {
+                EngineArg::Sherpa => "sherpa",
+                EngineArg::Nspeech => "nspeech",
+            },
+            inner: RwLock::new(None),
+        }
+    }
+
+    fn set(&self, engine: Arc<dyn Engine>) {
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Some(engine);
+    }
+
+    fn get(&self) -> Option<Arc<dyn Engine>> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn still_loading(direction: &str) -> EngineError {
+        EngineError::Unsupported(format!(
+            "engine is still loading: {direction} is unavailable until \
+             /health/ready reports ready; try again shortly"
+        ))
+    }
+}
+
+impl Engine for EngineSlot {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn info(&self) -> EngineInfo {
+        self.get().map_or_else(
+            || EngineInfo {
+                stt_sample_rate: 0,
+                tts_sample_rate: None,
+                streaming_stt: false,
+                stt_available: false,
+                tts_available: false,
+            },
+            |engine| engine.info(),
+        )
+    }
+
+    fn voices(&self) -> Vec<VoiceInfo> {
+        self.get().map_or_else(Vec::new, |engine| engine.voices())
+    }
+
+    fn transcribe(
+        &self,
+        audio: &Audio16kMono,
+        opts: &TranscribeOpts,
+    ) -> Result<Transcript, EngineError> {
+        match self.get() {
+            Some(engine) => engine.transcribe(audio, opts),
+            None => Err(Self::still_loading("STT")),
+        }
+    }
+
+    fn synthesize(
+        &self,
+        text: &str,
+        voice: &str,
+        opts: &SynthOpts,
+    ) -> Result<SynthAudio, EngineError> {
+        match self.get() {
+            Some(engine) => engine.synthesize(text, voice, opts),
+            None => Err(Self::still_loading("TTS")),
+        }
+    }
+
+    fn start_stt_stream(
+        &self,
+        opts: &StreamSttOpts,
+    ) -> Result<Box<dyn StreamingSttSession>, EngineError> {
+        match self.get() {
+            Some(engine) => engine.start_stt_stream(opts),
+            None => Err(Self::still_loading("streaming STT")),
         }
     }
 }
@@ -540,6 +635,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         },
         "endpoints": [
             "GET /health",
+            "GET /healthz",
             "GET /health/ready",
             "GET /v1/models",
             "GET /v1/models/{id}",
@@ -1911,6 +2007,7 @@ pub fn build_router_with_request_log(
 ) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/healthz", get(health))
         .route("/health/ready", get(ready))
         .route("/v1/models", get(list_models))
         .route("/v1/models/{id}", get(get_model))
@@ -2333,10 +2430,13 @@ fn validate_named_models(
     Ok(())
 }
 
-/// Load the chosen engine (on a blocking task), bind, and serve
-/// until a shutdown signal (graceful shutdown). The engine loads
-/// before binding and the ready flag is set only after a successful
-/// load.
+/// Bind first, then load the chosen engine (on a blocking task) and
+/// serve until a shutdown signal (graceful shutdown). Binding before
+/// loading means a port conflict fails fast, before any model work,
+/// and `/health` answers (200) while `/health/ready` reports 503
+/// until the load (and requested warmup) completes and the engine is
+/// published into the slot; a load failure stops the listener and
+/// returns the error without serving traffic.
 pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), String> {
     if args.max_stream_sessions == 0 {
         return Err("--max-stream-sessions must be positive, got 0".to_string());
@@ -2406,59 +2506,23 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     let engine_kind = resolved.engine;
     let thread_count = effective_threads;
     let models_dir_path = models_dir.clone();
-    if resolved.auto {
-        let auto_dir = models_dir.clone();
-        let auto_engine = resolved.engine;
-        let auto_offline = args.offline;
-        tokio::task::spawn_blocking(move || {
-            auto_bootstrap(
-                auto_engine,
-                &auto_dir,
-                auto_offline,
-                download_model_with_progress,
-            )
-        })
-        .await
-        .map_err(|e| format!("auto-bootstrap task failed: {e}"))??;
-    }
-    let engine =
-        tokio::task::spawn_blocking(move || load_engine(engine_kind, thread_count, &models_dir))
-            .await
-            .map_err(|e| format!("engine load task failed: {e}"))??;
 
-    if args.warmup {
-        eprintln!("oris serve: warming up engine (--warmup)...");
-        let warm_engine = Arc::clone(&engine);
-        let warm_voice = resolved.voice.clone();
-        let joined = tokio::task::spawn_blocking(move || {
-            warmup_engine(&*warm_engine, warm_voice.as_deref())
-        })
-        .await;
-        match joined {
-            Ok(report) => eprintln!(
-                "oris serve: warmup done (synth_ms={:?}, transcribe_ms={:?})",
-                report.synth_ms, report.transcribe_ms
-            ),
-            Err(e) => {
-                eprintln!("oris serve: WARNING: warmup task failed ({e}); continuing startup")
-            }
-        }
-    }
+    // Bind first (see the doc comment): the listener serves health
+    // probes with ready=false while the engine loads below.
+    let addr = format!("{}:{}", resolved.host, resolved.port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("binding {addr}: {e}"))?;
+    eprintln!("oris serve: listening on http://{addr} (loading)");
 
     let ready = Arc::new(AtomicBool::new(false));
-    let mut state = AppState::new(engine, Arc::clone(&ready));
+    let slot = Arc::new(EngineSlot::new(engine_kind));
+    let mut state = AppState::new(slot.clone(), Arc::clone(&ready));
     state.default_voice = resolved.voice.clone();
     state.models_dir = models_dir_path;
     state.stream_sessions = Arc::new(tokio::sync::Semaphore::new(args.max_stream_sessions));
     state.max_stream_sessions = args.max_stream_sessions;
     state.stream_max_seconds = args.stream_max_seconds;
-    ready.store(true, Ordering::SeqCst);
-
-    let addr = format!("{}:{}", resolved.host, resolved.port);
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .map_err(|e| format!("binding {addr}: {e}"))?;
-    eprintln!("oris serve: listening on http://{addr} (ready)");
 
     let request_log = crate::request_log::RequestLogConfig::from_env();
     if request_log.enabled {
@@ -2473,16 +2537,76 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
         );
     }
 
+    let ready_shutdown = Arc::clone(&ready);
     let serving = axum::serve(listener, build_router_with_request_log(state, request_log))
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            ready.store(false, Ordering::SeqCst);
+            ready_shutdown.store(false, Ordering::SeqCst);
             eprintln!("oris serve: shutdown signal received, shutting down");
         });
+    let mut serving_task = tokio::spawn(serving);
+
+    let load_result = async move {
+        if resolved.auto {
+            let auto_dir = models_dir.clone();
+            let auto_engine = resolved.engine;
+            let auto_offline = args.offline;
+            tokio::task::spawn_blocking(move || {
+                auto_bootstrap(
+                    auto_engine,
+                    &auto_dir,
+                    auto_offline,
+                    download_model_with_progress,
+                )
+            })
+            .await
+            .map_err(|e| format!("auto-bootstrap task failed: {e}"))??;
+        }
+        let engine = tokio::task::spawn_blocking(move || {
+            load_engine(engine_kind, thread_count, &models_dir)
+        })
+        .await
+        .map_err(|e| format!("engine load task failed: {e}"))??;
+
+        if args.warmup {
+            eprintln!("oris serve: warming up engine (--warmup)...");
+            let warm_engine = Arc::clone(&engine);
+            let warm_voice = resolved.voice.clone();
+            let joined = tokio::task::spawn_blocking(move || {
+                warmup_engine(&*warm_engine, warm_voice.as_deref())
+            })
+            .await;
+            match joined {
+                Ok(report) => eprintln!(
+                    "oris serve: warmup done (synth_ms={:?}, transcribe_ms={:?})",
+                    report.synth_ms, report.transcribe_ms
+                ),
+                Err(e) => {
+                    eprintln!("oris serve: WARNING: warmup task failed ({e}); continuing startup")
+                }
+            }
+        }
+        Ok::<Arc<dyn Engine>, String>(engine)
+    }
+    .await;
+    let engine = match load_result {
+        Ok(engine) => engine,
+        Err(err) => {
+            serving_task.abort();
+            let _ = serving_task.await;
+            return Err(err);
+        }
+    };
+    slot.set(engine);
+    ready.store(true, Ordering::SeqCst);
+    eprintln!("oris serve: listening on http://{addr} (ready)");
+
     // Bound the graceful drain: idle exits stay prompt, but a stuck
     // connection must not hold the process open forever.
-    match tokio::time::timeout(Duration::from_secs(30), serving).await {
-        Ok(result) => result.map_err(|e| format!("serving: {e}")),
+    match tokio::time::timeout(Duration::from_secs(30), &mut serving_task).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(e))) => Err(format!("serving: {e}")),
+        Ok(Err(e)) => Err(format!("serving task failed: {e}")),
         Err(_) => {
             eprintln!("oris serve: shutdown timeout; forcing exit");
             std::process::exit(0);

@@ -165,7 +165,8 @@ impl Engine for SherpaEngine {
             None => Err(EngineError::Unsupported(
                 "sherpa STT is not available: no STT model is loaded \
                  (sherpa-whisper-tiny-en); run `oris models download \
-                 sherpa-whisper-tiny-en` and restart".into(),
+                 sherpa-whisper-tiny-en` and restart"
+                    .into(),
             )),
         }
     }
@@ -181,7 +182,8 @@ impl Engine for SherpaEngine {
             None => Err(EngineError::Unsupported(
                 "sherpa TTS is not available: no TTS model is loaded \
                  (sherpa-kokoro-int8-en); run `oris models download \
-                 sherpa-kokoro-int8-en sherpa-lexicon-en-us` and restart".into(),
+                 sherpa-kokoro-int8-en sherpa-lexicon-en-us` and restart"
+                    .into(),
             )),
         }
     }
