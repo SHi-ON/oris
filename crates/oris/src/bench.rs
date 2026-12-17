@@ -429,9 +429,10 @@ fn ensure_stt_fixture(fixtures_dir: &Path, models_dir: &Path) -> Result<PathBuf,
         .map_err(|e| format!("creating {}: {e}", dest.parent().unwrap().display()))?;
 
     let mut notes: Vec<String> = Vec::new();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    candidates.push(models_dir.join("sherpa-onnx-whisper-tiny.en/test_wavs/0.wav"));
-    candidates.push(models_dir.join("sherpa-whisper-tiny-en/test_wavs/0.wav"));
+    let candidates: Vec<PathBuf> = vec![
+        models_dir.join("sherpa-onnx-whisper-tiny.en/test_wavs/0.wav"),
+        models_dir.join("sherpa-whisper-tiny-en/test_wavs/0.wav"),
+    ];
 
     for candidate in &candidates {
         if !candidate.is_file() {
