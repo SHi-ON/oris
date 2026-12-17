@@ -216,9 +216,7 @@ matters more than aggregate throughput, run at concurrency 1. The full
 per-fixture window cells are in the server-mode result files (only the
 sherpa long-fixture file is published in this repository).
 
-Throughput saturates as concurrency grows: an audit probe at 2 engine
-threads found the knee at about 8 clients, with concurrency 12 giving
-no further gain.
+In the canonical windows above (concurrency 1 to 6 at 4 engine threads), most of the throughput gain is already present by concurrency 4 (for example sherpa STT: 23.16 of 23.47 audio s/s). No claim is made above concurrency 6.
 
 ## Memory and cold start
 
@@ -254,6 +252,7 @@ cargo build --release --features nspeech
 
 Notes:
 
+- Stop any running `oris serve` before `bench server` (both default to port 18080; `bench server` refuses to start while the port is in use), or pass `--port <n>` to `bench server`.
 - The nspeech runs need a binary built with `--features nspeech` (see
   the README; the second build above). For nspeech engine benchmarks,
   run one process per `--threads` value: its rayon thread pool is
@@ -281,7 +280,7 @@ the tables above:
   n=20; 3573 ms, RTF 1.059 at n=5) than the published p50 of 3119 ms
   (RTF 0.924), while the paired engine-mode figure reproduced within
   +1.3%. Treat the published server-mode nspeech TTS numbers as
-  optimistic by roughly 15%.
+  optimistic by roughly 15%. The rerun result files are not committed in this repository; the figures above are from unpublished local reruns on the same host.
 - Each server file contains two cells at concurrency 1 for the same
   fixture: a latency cell, which carries an `http_overhead_ms` value,
   and a concurrency-window cell, which does not. The presence of the
