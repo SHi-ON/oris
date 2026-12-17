@@ -143,6 +143,35 @@ pub static REGISTRY: &[ModelInfo] = &[
         ],
     },
     ModelInfo {
+        name: "sherpa-streaming-zipformer-en-20M-2023-02-17",
+        kind: ModelKind::Stt,
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2",
+        sha256: "9c559283e8498d3fe95913c79ca1cb454bb26281ac2b102b41306c7d752765d9",
+        bytes: 127_887_156,
+        files: &[
+            ModelFile {
+                path: "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/encoder-epoch-99-avg-1.int8.onnx",
+                bytes: 42_845_182,
+                sha256: "3810755ce7c3ab26b42a8bcf39d191308fa27fb0f53358823ba46141d03b7eb3",
+            },
+            ModelFile {
+                path: "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/decoder-epoch-99-avg-1.int8.onnx",
+                bytes: 539_499,
+                sha256: "21e2a2acd961b3ac72f55be2f10f1a285e1b0b0ba010d7c0b6eab141411b163c",
+            },
+            ModelFile {
+                path: "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/joiner-epoch-99-avg-1.int8.onnx",
+                bytes: 259_572,
+                sha256: "e085d73b593cf9b0707f370dbd656d58327d3fe36d80d849202ef81df02cb01e",
+            },
+            ModelFile {
+                path: "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/tokens.txt",
+                bytes: 5_048,
+                sha256: "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
+            },
+        ],
+    },
+    ModelInfo {
         name: "sherpa-kokoro-int8-en",
         kind: ModelKind::Tts,
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2",
@@ -723,6 +752,7 @@ mod tests {
         // The primary entries named in the plan must exist.
         for name in [
             "sherpa-whisper-tiny-en",
+            "sherpa-streaming-zipformer-en-20M-2023-02-17",
             "sherpa-kokoro-int8-en",
             "sherpa-lexicon-en-us",
             "sherpa-silero-vad-v5",
