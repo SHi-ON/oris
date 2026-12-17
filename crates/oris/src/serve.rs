@@ -102,7 +102,12 @@ pub struct ServeArgs {
     /// TCP port to listen on (1-65535).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65535))]
     pub port: Option<u16>,
-    /// Engine thread count (positive).
+    /// Engine thread count (positive). Clamped with a warning to the
+    /// usable CPU count: engine threads (sherpa `num_threads` / the
+    /// rayon pool) run alongside tokio's worker pool (one worker per
+    /// CPU by default, running HTTP/IO) and `spawn_blocking` tasks, so
+    /// oversubscription starves serving. Leaving a core free helps --
+    /// on the 6-core benchmark host, 4 threads was the sweet spot.
     #[arg(long)]
     pub threads: Option<u32>,
     /// Default TTS voice when a speech request omits `voice`.
@@ -1345,11 +1350,58 @@ fn is_loopback_host(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Usable CPUs for engine threads: `available_parallelism` (cgroup /
+/// affinity aware), falling back to "unbounded" when the platform
+/// cannot report it, so an unknown host is never clamped blindly.
+fn usable_cpus() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(usize::MAX)
+}
+
+/// Pure clamp behind [`effective_threads`]: `(effective, was_clamped)`.
+/// `requested == 0` passes through untouched so the existing
+/// positive-value errors downstream still fire; `available == 0`
+/// (unreportable) likewise never clamps.
+fn clamp_threads(requested: u32, available: usize) -> (u32, bool) {
+    if requested == 0 || available == 0 {
+        return (requested, false);
+    }
+    let cap = u32::try_from(available).unwrap_or(u32::MAX);
+    if requested > cap {
+        (cap, true)
+    } else {
+        (requested, false)
+    }
+}
+
+/// Effective engine thread count for `--threads requested`: clamped
+/// to the usable CPU count, with a stderr WARNING when clamped.
+/// Calling this on an already-clamped value is a no-op (no second
+/// warning), so entry points and loaders can both apply it.
+pub(crate) fn effective_threads(requested: u32) -> u32 {
+    let available = usable_cpus();
+    let (effective, clamped) = clamp_threads(requested, available);
+    if clamped {
+        eprintln!(
+            "WARNING: --threads {requested} exceeds usable CPUs ({available}); \
+             clamping engine threads to {effective}. Engine threads (sherpa \
+             num_threads / rayon pool) run alongside tokio's worker pool \
+             (one worker per CPU by default, running HTTP/IO) and \
+             spawn_blocking tasks, so oversubscription starves the serving \
+             path. Leaving a core free helps: on the 6-core benchmark host \
+             --threads 4 was the sweet spot"
+        );
+    }
+    effective
+}
+
 fn load_engine(
     engine_arg: EngineArg,
     threads: u32,
     models_dir: &std::path::Path,
 ) -> Result<Arc<dyn Engine>, String> {
+    let threads = effective_threads(threads);
     let threads =
         i32::try_from(threads).map_err(|_| format!("--threads {threads} is too large"))?;
     match engine_arg {
@@ -1549,14 +1601,15 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
         );
     }
 
+    let effective_threads = effective_threads(resolved.threads);
     eprintln!(
         "oris serve: loading {:?} engine from {} ({} thread(s))...",
         resolved.engine,
         models_dir.display(),
-        resolved.threads
+        effective_threads
     );
     let engine_kind = resolved.engine;
-    let thread_count = resolved.threads;
+    let thread_count = effective_threads;
     let models_dir_path = models_dir.clone();
     if resolved.auto {
         let auto_dir = models_dir.clone();
@@ -1746,6 +1799,41 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_threads_caps_at_available_and_reports_it() {
+        assert_eq!(clamp_threads(99, 6), (6, true));
+        assert_eq!(clamp_threads(7, 6), (6, true));
+        assert_eq!(clamp_threads(6, 6), (6, false));
+        assert_eq!(clamp_threads(4, 6), (4, false));
+        assert_eq!(clamp_threads(1, 1), (1, false));
+        assert_eq!(clamp_threads(2, 1), (1, true));
+    }
+
+    #[test]
+    fn clamp_threads_passes_zero_and_unknown_availability_through() {
+        // Zero must survive so callers keep their positive-value errors.
+        assert_eq!(clamp_threads(0, 6), (0, false));
+        // Unreportable availability (0 / huge) never clamps.
+        assert_eq!(clamp_threads(99, 0), (99, false));
+        assert_eq!(clamp_threads(99, usize::MAX), (99, false));
+    }
+
+    #[test]
+    fn effective_threads_never_exceeds_usable_cpus() {
+        let available = usable_cpus();
+        for requested in [1, 4, 99, u32::MAX] {
+            let effective = effective_threads(requested);
+            assert!(
+                effective <= u32::try_from(available).unwrap_or(u32::MAX),
+                "requested {requested} gave effective {effective} above usable {available}"
+            );
+            assert!(effective >= 1);
+        }
+        // Idempotent: an already-effective value is not re-clamped.
+        let once = effective_threads(99);
+        assert_eq!(effective_threads(once), once);
+    }
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use oris_core::{EngineInfo, StreamingSttSession, SynthAudio, Transcript, VoiceInfo};

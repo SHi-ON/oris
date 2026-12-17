@@ -104,6 +104,13 @@ Select the inference engine with `--engine sherpa|nspeech` on
 sets the engine thread count (default 4 for `oris serve` and
 `oris bench server`, always an explicit positive value;
 `oris bench engine` sweeps 1, 2, 4, 6, and 12 threads by default).
+A `--threads` value above the usable CPU count
+(`available_parallelism`) is clamped to that count with a stderr
+warning: engine threads (sherpa `num_threads` / the rayon pool) run
+alongside tokio's worker pool (one worker per CPU by default,
+running HTTP/IO) and `spawn_blocking` tasks, so oversubscribing
+starves the serving path. Leaving a core free helps -- on the
+6-core benchmark host, `--threads 4` was the sweet spot.
 
 - `sherpa` is included in the default build (`cargo build --release`).
 - `nspeech` is optional and requires a build with its Cargo feature:

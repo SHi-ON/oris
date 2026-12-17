@@ -98,7 +98,8 @@ struct CommonBenchArgs {
 pub struct EngineBenchArgs {
     #[command(flatten)]
     common: CommonBenchArgs,
-    /// Engine thread counts, comma-separated. With the nspeech engine,
+    /// Engine thread counts, comma-separated, each clamped with a
+    /// warning to the usable CPU count. With the nspeech engine,
     /// the rayon pool is built once per process at the first load's
     /// thread count, so use one threads value per invocation.
     #[arg(long, default_value = "1,2,4,6,12")]
@@ -109,7 +110,10 @@ pub struct EngineBenchArgs {
 pub struct ServerBenchArgs {
     #[command(flatten)]
     common: CommonBenchArgs,
-    /// Server engine thread count(s), comma-separated.
+    /// Server engine thread count(s), comma-separated, each clamped
+    /// with a warning to the usable CPU count (engine threads run
+    /// alongside tokio's worker pool; on a 6-core host 4 was the
+    /// benchmarked sweet spot).
     #[arg(long, default_value = "4")]
     threads: String,
     /// Client concurrency levels for the window cells, comma-separated.
@@ -203,11 +207,22 @@ fn params_from(
     if window_secs == 0 && !concurrency.is_empty() {
         return Err("--window-secs must be positive, got 0".to_string());
     }
+    // Clamp each requested count once here (warning per clamped
+    // value) so cells, reports, and the spawned serve child all
+    // record the effective count; dedupe after clamping (e.g.
+    // 6 and 99 on a 6-core host collapse to one 6 cell).
+    let mut clamped_threads: Vec<u32> = Vec::new();
+    for requested in parse_u32_list(threads, "--threads")? {
+        let effective = crate::serve::effective_threads(requested);
+        if !clamped_threads.contains(&effective) {
+            clamped_threads.push(effective);
+        }
+    }
     Ok(BenchParams {
         engine: common.engine,
         want_stt: common.kind != KindArg::Tts,
         want_tts: common.kind != KindArg::Stt,
-        threads: parse_u32_list(threads, "--threads")?,
+        threads: clamped_threads,
         reps: common.reps,
         warmup: common.warmup,
         fixtures_dir: common.fixtures_dir,
@@ -1216,6 +1231,7 @@ fn load_engine(
     models_dir: &Path,
     threads: u32,
 ) -> Result<Box<dyn Engine>, String> {
+    let threads = crate::serve::effective_threads(threads);
     let threads =
         i32::try_from(threads).map_err(|_| format!("--threads {threads} is too large"))?;
     match engine {
