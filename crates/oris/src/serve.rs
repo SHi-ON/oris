@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Multipart, State},
+    extract::{DefaultBodyLimit, Multipart, Path, State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -26,6 +26,16 @@ use serde_json::{Value, json};
 
 /// Hard request-body cap for every route (413 beyond this).
 const MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
+
+/// Maximum `input` characters accepted by the speech route.
+const MAX_SPEECH_CHARS: usize = 4096;
+
+/// Concurrent engine calls allowed before requests get 429.
+const ENGINE_PERMITS: usize = 8;
+
+/// Audio duration cap (seconds) for the nspeech engine, whose batch
+/// transcribe path is only proven up to 60 s.
+const NSPEECH_MAX_AUDIO_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EngineArg {
@@ -69,46 +79,82 @@ pub struct AppState {
     /// Voice used when a speech request omits `voice` (then the engine's
     /// first voice, then the empty string which the engine rejects).
     pub default_voice: Option<String>,
+    /// Bounds concurrent engine calls; handlers `try_acquire_owned`
+    /// before `spawn_blocking` and answer 429 when exhausted.
+    pub semaphore: Arc<tokio::sync::Semaphore>,
+    /// Maximum transcription audio duration in seconds, when the
+    /// engine has a proven batch limit (nspeech: 60 s).
+    pub max_audio_secs: Option<u64>,
+    /// Models directory, for `downloaded` flags on model listings.
+    pub models_dir: PathBuf,
 }
 
 impl AppState {
     pub fn new(engine: Arc<dyn Engine>, ready: Arc<AtomicBool>) -> Self {
         let engine_name = engine.name().to_string();
+        let max_audio_secs = if engine_name == "nspeech" {
+            Some(NSPEECH_MAX_AUDIO_SECS)
+        } else {
+            None
+        };
         Self {
             engine,
             engine_name,
             ready,
             default_voice: None,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(ENGINE_PERMITS)),
+            max_audio_secs,
+            models_dir: PathBuf::from("./models"),
         }
     }
 }
 
-/// Error body: `{"error": {"message": ...}}` with the status mapped from
-/// the engine error kind.
+/// Error body: `{"error": {"message", "type", "code", "param"}}` with
+/// the status mapped from the engine error kind. 5xx engine/internal
+/// failures answer with a generic message; the underlying detail is
+/// logged to stderr only.
 struct ApiError {
     status: StatusCode,
     message: String,
+    code: &'static str,
 }
 
 impl ApiError {
-    fn bad_request(message: impl Into<String>) -> Self {
+    fn with_code(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status,
             message: message.into(),
+            code,
         }
     }
 
-    fn internal(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: message.into(),
-        }
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::BAD_REQUEST, "invalid_request", message)
+    }
+
+    fn invalid_audio(message: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::BAD_REQUEST, "invalid_audio", message)
+    }
+
+    fn internal(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        eprintln!("engine error: {detail}");
+        Self::with_code(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "engine_error",
+            "engine error",
+        )
     }
 
     fn payload_too_large(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::PAYLOAD_TOO_LARGE,
-            message: message.into(),
+        Self::with_code(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
+    }
+
+    fn error_type(&self) -> &'static str {
+        if self.status == StatusCode::TOO_MANY_REQUESTS || self.status.is_server_error() {
+            "server_error"
+        } else {
+            "invalid_request_error"
         }
     }
 }
@@ -125,15 +171,18 @@ fn multipart_error(err: axum::extract::multipart::MultipartError) -> ApiError {
 
 impl From<EngineError> for ApiError {
     fn from(err: EngineError) -> Self {
-        let status = match err {
-            EngineError::UnknownVoice(_) => StatusCode::NOT_FOUND,
-            EngineError::InvalidAudio(_) => StatusCode::BAD_REQUEST,
-            EngineError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
-            EngineError::Model(_) | EngineError::Inference(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Self {
-            status,
-            message: err.to_string(),
+        let message = err.to_string();
+        match err {
+            EngineError::UnknownVoice(_) => {
+                Self::with_code(StatusCode::NOT_FOUND, "unknown_voice", message)
+            }
+            EngineError::InvalidAudio(_) => {
+                Self::with_code(StatusCode::BAD_REQUEST, "invalid_audio", message)
+            }
+            EngineError::Unsupported(_) => {
+                Self::with_code(StatusCode::NOT_IMPLEMENTED, "unsupported_engine", message)
+            }
+            EngineError::Model(_) | EngineError::Inference(_) => ApiError::internal(message),
         }
     }
 }
@@ -142,7 +191,14 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
             self.status,
-            Json(json!({ "error": { "message": self.message } })),
+            Json(json!({
+                "error": {
+                    "message": self.message,
+                    "type": self.error_type(),
+                    "code": self.code,
+                    "param": Value::Null,
+                }
+            })),
         )
             .into_response()
     }
@@ -174,8 +230,27 @@ async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-async fn list_models() -> Json<Value> {
+fn model_json(m: &models::ModelInfo, models_dir: &std::path::Path) -> Value {
+    json!({
+        "id": m.name,
+        "object": "model",
+        "created": 0,
+        "owned_by": "oris",
+        "name": m.name,
+        "kind": m.kind.as_str(),
+        "bytes": m.bytes,
+        "url": m.url,
+        "downloaded": m.is_downloaded(models_dir),
+    })
+}
+
+async fn list_models(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
+        "object": "list",
+        "data": models::REGISTRY
+            .iter()
+            .map(|m| model_json(m, &state.models_dir))
+            .collect::<Vec<_>>(),
         "models": models::REGISTRY
             .iter()
             .map(|m| json!({
@@ -186,6 +261,24 @@ async fn list_models() -> Json<Value> {
             }))
             .collect::<Vec<_>>(),
     }))
+}
+
+async fn get_model(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    match models::find(&id) {
+        Some(m) => Ok(Json(model_json(m, &state.models_dir))),
+        None => Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "unknown_model",
+            format!("unknown model `{id}`"),
+        )),
+    }
+}
+
+async fn not_found() -> ApiError {
+    ApiError::with_code(StatusCode::NOT_FOUND, "not_found", "not found")
 }
 
 async fn capabilities(State(state): State<AppState>) -> Json<Value> {
@@ -202,6 +295,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
             "GET /health",
             "GET /health/ready",
             "GET /v1/models",
+            "GET /v1/models/{id}",
             "GET /v1/capabilities",
             "GET /v1/audio/voices",
             "POST /v1/audio/transcriptions",
@@ -217,16 +311,16 @@ async fn list_voices(State(state): State<AppState>) -> Json<Value> {
 /// Decode a 16 kHz mono 16-bit WAV into the STT input contract.
 fn decode_wav(bytes: &[u8]) -> Result<Audio16kMono, ApiError> {
     let mut reader = hound::WavReader::new(Cursor::new(bytes))
-        .map_err(|e| ApiError::bad_request(format!("invalid WAV: {e}")))?;
+        .map_err(|e| ApiError::invalid_audio(format!("invalid WAV: {e}")))?;
     let spec = reader.spec();
     if spec.sample_rate != 16_000 || spec.channels != 1 {
-        return Err(ApiError::bad_request(format!(
+        return Err(ApiError::invalid_audio(format!(
             "expected 16000 Hz mono WAV, got {} Hz, {} channel(s)",
             spec.sample_rate, spec.channels
         )));
     }
     if spec.sample_format != hound::SampleFormat::Int || spec.bits_per_sample != 16 {
-        return Err(ApiError::bad_request(format!(
+        return Err(ApiError::invalid_audio(format!(
             "expected 16-bit integer WAV samples, got {:?} {}-bit",
             spec.sample_format, spec.bits_per_sample
         )));
@@ -235,16 +329,29 @@ fn decode_wav(bytes: &[u8]) -> Result<Audio16kMono, ApiError> {
         .samples::<i16>()
         .map(|s| s.map(|v| f32::from(v) / 32_768.0))
         .collect::<Result<_, _>>()
-        .map_err(|e| ApiError::bad_request(format!("invalid WAV samples: {e}")))?;
+        .map_err(|e| ApiError::invalid_audio(format!("invalid WAV samples: {e}")))?;
     Ok(Audio16kMono { samples })
+}
+
+/// Acquire one engine permit, or answer 429 `engine_busy`. The permit
+/// is held by the caller across the blocking engine call.
+fn acquire_engine_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    state.semaphore.clone().try_acquire_owned().map_err(|_| {
+        ApiError::with_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            "engine_busy",
+            "engine is busy: too many concurrent requests",
+        )
+    })
 }
 
 async fn transcriptions(
     State(state): State<AppState>,
     mut multipart: Multipart,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut language: Option<String> = None;
+    let mut response_format: Option<String> = None;
     while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
         let name = field.name().map(str::to_string);
         match name.as_deref() {
@@ -254,9 +361,23 @@ async fn transcriptions(
             Some("language") => {
                 language = Some(field.text().await.map_err(multipart_error)?);
             }
+            Some("response_format") => {
+                response_format = Some(field.text().await.map_err(multipart_error)?);
+            }
+            Some(
+                "model"
+                | "prompt"
+                | "temperature"
+                | "timestamp_granularities"
+                | "timestamp_granularities[]",
+            ) => {
+                let _ = field.text().await.map_err(multipart_error)?;
+            }
             Some(other) => {
                 return Err(ApiError::bad_request(format!(
-                    "unknown multipart field `{other}`: expected `file` and `language`"
+                    "unknown multipart field `{other}`: expected `file`, `language`, \
+                     `model`, `prompt`, `temperature`, `timestamp_granularities`, \
+                     or `response_format`"
                 )));
             }
             None => {
@@ -264,20 +385,52 @@ async fn transcriptions(
             }
         }
     }
+    let format = response_format.as_deref().unwrap_or("json");
+    if !matches!(format, "json" | "verbose_json" | "text") {
+        return Err(ApiError::bad_request(format!(
+            "unsupported response_format `{format}`: expected one of \
+             `json`, `verbose_json`, `text`"
+        )));
+    }
     let bytes =
         file_bytes.ok_or_else(|| ApiError::bad_request("missing multipart `file` field"))?;
     let decoded = tokio::task::spawn_blocking(move || decode_wav(&bytes))
         .await
         .map_err(|e| ApiError::internal(format!("decode task failed: {e}")))?;
     let audio = decoded?;
+    let duration_secs = audio.samples.len() as f64 / 16_000.0;
+    if let Some(cap) = state.max_audio_secs
+        && audio.samples.len() as u64 > cap * 16_000
+    {
+        return Err(ApiError::bad_request(format!(
+            "audio duration {duration_secs:.1}s exceeds the {} engine limit of {cap}s",
+            state.engine_name
+        )));
+    }
 
+    let _permit = acquire_engine_permit(&state)?;
     let engine = state.engine.clone();
     let opts = TranscribeOpts { language };
     let transcript = tokio::task::spawn_blocking(move || engine.transcribe(&audio, &opts))
         .await
         .map_err(|e| ApiError::internal(format!("transcription task failed: {e}")))?
         .map_err(ApiError::from)?;
-    Ok(Json(json!({ "text": transcript.text })))
+    match format {
+        "text" => Ok((
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            transcript.text,
+        )
+            .into_response()),
+        "verbose_json" => Ok(Json(json!({
+            "text": transcript.text,
+            "language": "en",
+            "duration": duration_secs,
+            "words": [],
+            "segments": [],
+        }))
+        .into_response()),
+        _ => Ok(Json(json!({ "text": transcript.text })).into_response()),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,10 +476,27 @@ fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, ApiError> {
 
 async fn speech(
     State(state): State<AppState>,
-    Json(req): Json<SpeechRequest>,
+    req: Result<Json<SpeechRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let Json(req) = req.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::payload_too_large(rejection.body_text())
+        } else {
+            ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                rejection.body_text(),
+            )
+        }
+    })?;
     if req.input.trim().is_empty() {
         return Err(ApiError::bad_request("`input` must not be empty"));
+    }
+    let input_chars = req.input.chars().count();
+    if input_chars > MAX_SPEECH_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "`input` must be at most {MAX_SPEECH_CHARS} characters, got {input_chars}"
+        )));
     }
     let format = req.response_format.as_deref().unwrap_or("wav");
     if format != "wav" && format != "pcm" {
@@ -335,11 +505,12 @@ async fn speech(
         )));
     }
     let speed = req.speed.unwrap_or(1.0);
-    if !speed.is_finite() || speed <= 0.0 {
+    if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
         return Err(ApiError::bad_request(format!(
-            "speed must be a positive finite number, got {speed}"
+            "speed must be between 0.25 and 4.0, got {speed}"
         )));
     }
+    let _permit = acquire_engine_permit(&state)?;
     let voice = req
         .voice
         .clone()
@@ -381,10 +552,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/health/ready", get(ready))
         .route("/v1/models", get(list_models))
+        .route("/v1/models/{id}", get(get_model))
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/audio/voices", get(list_voices))
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/v1/audio/speech", post(speech))
+        .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -470,6 +643,7 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     );
     let engine_kind = args.engine;
     let thread_count = args.threads;
+    let models_dir_path = models_dir.clone();
     let engine =
         tokio::task::spawn_blocking(move || load_engine(engine_kind, thread_count, &models_dir))
             .await
@@ -478,6 +652,7 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     let ready = Arc::new(AtomicBool::new(false));
     let mut state = AppState::new(engine, Arc::clone(&ready));
     state.default_voice = args.voice.clone();
+    state.models_dir = models_dir_path;
     ready.store(true, Ordering::SeqCst);
 
     let addr = format!("{}:{}", args.host, args.port);
@@ -590,6 +765,10 @@ mod tests {
             Arc::new(StubEngine),
             Arc::new(AtomicBool::new(ready)),
         ))
+    }
+
+    fn stub_state() -> AppState {
+        AppState::new(Arc::new(StubEngine), Arc::new(AtomicBool::new(true)))
     }
 
     /// Drive `req` through the router; returns (status, headers, body).
@@ -801,15 +980,90 @@ mod tests {
     #[tokio::test]
     async fn transcribe_unknown_multipart_field_rejected_400() {
         let (boundary, body) =
-            multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("model", "whisper-tiny")]);
+            multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("bogus_field", "x")]);
         let (status, _, resp) = send(router(true), transcribe_request(&boundary, body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: Value = serde_json::from_slice(&resp).unwrap();
         let msg = v["error"]["message"].as_str().unwrap();
         assert!(
-            msg.contains("unknown multipart field `model`"),
+            msg.contains("unknown multipart field `bogus_field`"),
             "message must name the unknown field: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn transcribe_drains_known_openai_fields() {
+        let (boundary, body) = multipart_wav_with_fields(
+            &wav_bytes(16_000, 1, 1_600),
+            &[
+                ("model", "whisper-tiny"),
+                ("prompt", "some context"),
+                ("temperature", "0.2"),
+                ("timestamp_granularities[]", "word"),
+                ("timestamp_granularities[]", "segment"),
+            ],
+        );
+        let (status, _, resp) = send(router(true), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(v["text"], "hello from stub");
+    }
+
+    #[tokio::test]
+    async fn transcribe_verbose_json_and_text_formats() {
+        let (boundary, body) = multipart_wav_with_fields(
+            &wav_bytes(16_000, 1, 1_600),
+            &[("response_format", "verbose_json")],
+        );
+        let (status, _, resp) = send(router(true), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(v["text"], "hello from stub");
+        assert_eq!(v["language"], "en");
+        assert!((v["duration"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+        assert_eq!(v["words"], json!([]));
+        assert_eq!(v["segments"], json!([]));
+
+        let (boundary, body) =
+            multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("response_format", "text")]);
+        let (status, headers, resp) = send(router(true), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .contains("text/plain"),
+            "{headers:?}"
+        );
+        assert_eq!(resp, b"hello from stub");
+
+        let (boundary, body) =
+            multipart_wav_with_fields(&wav_bytes(16_000, 1, 1_600), &[("response_format", "srt")]);
+        let (status, _, resp) = send(router(true), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("verbose_json") && msg.contains("`text`"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcribe_duration_cap_rejected_400() {
+        let mut state = stub_state();
+        state.max_audio_secs = Some(1);
+        let app = build_router(state);
+        let (boundary, body) = multipart_wav(&wav_bytes(16_000, 1, 32_000));
+        let (status, _, resp) = send(app.clone(), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&resp).unwrap();
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("stub") && msg.contains("1s"), "{msg}");
+
+        let (boundary, body) = multipart_wav(&wav_bytes(16_000, 1, 16_000));
+        let (status, _, _) = send(app, transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK, "exactly at the cap must pass");
     }
 
     #[tokio::test]
@@ -901,6 +1155,136 @@ mod tests {
             v["error"]["message"].as_str().unwrap().contains("nope"),
             "{v}"
         );
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        assert_eq!(v["error"]["code"], "unknown_voice", "{v}");
+        assert!(v["error"].get("param").is_some(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn speech_input_and_speed_caps_are_400() {
+        let long = "a".repeat(5_000);
+        let (status, _, body) = send(
+            router(true),
+            speech_request(json!({"input": long, "voice": "voice-a"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("4096"),
+            "{v}"
+        );
+
+        for speed in [0.0, 0.1, 4.5] {
+            let (status, _, body) = send(
+                router(true),
+                speech_request(json!({"input": "hello", "voice": "voice-a", "speed": speed})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "speed={speed}");
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.contains("0.25") && msg.contains("4.0"), "{msg}");
+        }
+
+        let (status, _, _) = send(
+            router(true),
+            speech_request(json!({"input": "hello", "voice": "voice-a", "speed": 4.0})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "boundary speed 4.0 must pass");
+    }
+
+    #[tokio::test]
+    async fn speech_malformed_json_envelope_400() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not json"))
+            .unwrap();
+        let (status, _, body) = send(router(true), req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "invalid_json", "{v}");
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    }
+
+    #[tokio::test]
+    async fn speech_engine_busy_429_when_no_permits() {
+        let mut state = stub_state();
+        state.semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        let (status, _, body) = send(
+            build_router(state),
+            speech_request(json!({"input": "hello", "voice": "voice-a"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "engine_busy", "{v}");
+    }
+
+    #[tokio::test]
+    async fn models_list_get_and_unknown_model() {
+        let (status, _, body) = send(
+            router(true),
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["object"], "list");
+        let data = v["data"].as_array().unwrap();
+        assert!(!data.is_empty());
+        let first = &data[0];
+        assert_eq!(first["id"], first["name"]);
+        assert_eq!(first["object"], "model");
+        assert_eq!(first["created"], 0);
+        assert_eq!(first["owned_by"], "oris");
+        assert!(first["downloaded"].is_boolean(), "{first}");
+        assert!(v["models"].as_array().is_some_and(|m| !m.is_empty()));
+
+        let (status, _, body) = send(
+            router(true),
+            Request::builder()
+                .uri("/v1/models/nspeech-moonshine")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["id"], "nspeech-moonshine");
+        assert_eq!(v["object"], "model");
+
+        let (status, _, body) = send(
+            router(true),
+            Request::builder()
+                .uri("/v1/models/no-such-model")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "unknown_model", "{v}");
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    }
+
+    #[tokio::test]
+    async fn unknown_route_fallback_envelope_404() {
+        let (status, _, body) = send(
+            router(true),
+            Request::builder().uri("/nope").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "not_found", "{v}");
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
     }
 
     #[tokio::test]
