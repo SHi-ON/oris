@@ -1252,8 +1252,7 @@ mod tests {
         // reaching the network would fail differently and slower).
         let info = synthetic_tar_info();
         let dir = temp_dir("guard-refuse");
-        let err =
-            download_inner(&info, &dir, false, &mut |_, _| {}, &|_| Ok(3_749)).unwrap_err();
+        let err = download_inner(&info, &dir, false, &mut |_, _| {}, &|_| Ok(3_749)).unwrap_err();
         let msg = err.to_string();
         match err {
             ModelError::InsufficientSpace {

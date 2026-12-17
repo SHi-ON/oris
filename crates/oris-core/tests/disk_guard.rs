@@ -23,9 +23,14 @@ fn env_floor_refuses_live_download_before_network() {
     fs::create_dir_all(&dir).unwrap();
 
     let info = get("sherpa-silero-vad-v5").unwrap();
-    std::env::set_var("ORIS_MIN_FREE_BYTES", u64::MAX.to_string());
-    let result = download(info, &dir, false, &mut |_, _| {});
-    std::env::remove_var("ORIS_MIN_FREE_BYTES");
+    // SAFETY: this binary contains only this one (ignored-by-default)
+    // test, so no other thread reads the environment concurrently.
+    unsafe {
+        std::env::set_var("ORIS_MIN_FREE_BYTES", u64::MAX.to_string());
+        let result = download(info, &dir, false, &mut |_, _| {});
+        std::env::remove_var("ORIS_MIN_FREE_BYTES");
+        result
+    };
 
     let err = result.unwrap_err();
     match err {
