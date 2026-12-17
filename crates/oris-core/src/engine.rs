@@ -123,6 +123,14 @@ pub enum StreamEvent {
 pub trait StreamingSttSession: Send {
     fn push(&mut self, samples: &[f32]) -> Result<Vec<StreamEvent>, EngineError>;
     fn finish(&mut self) -> Result<Vec<StreamEvent>, EngineError>;
+
+    /// Apply client session options that arrived after construction
+    /// (the serve layer constructs eagerly so it can emit `ready`
+    /// before the client's optional config frame). Called at most
+    /// once, before the first `push`; the default ignores the
+    /// options, for backends whose knobs are fixed at construction
+    /// (e.g. a recognizer-level endpointing rule).
+    fn configure(&mut self, _opts: &StreamSttOpts) {}
 }
 
 /// Speech-to-text / text-to-speech engine.
