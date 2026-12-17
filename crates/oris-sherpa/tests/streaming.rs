@@ -186,7 +186,10 @@ fn streaming_session_transcribes_fixture_body_against_batch() {
     if streamed_words == batch_words {
         eprintln!("G1_VERDICT parity (word-normalized) streamed={streamed_text:?}");
     } else {
-        eprintln!("G1_VERDICT gaps streamed={streamed_text:?} batch={:?}", batch.text);
+        eprintln!(
+            "G1_VERDICT gaps streamed={streamed_text:?} batch={:?}",
+            batch.text
+        );
     }
 }
 
