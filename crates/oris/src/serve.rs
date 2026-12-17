@@ -10,20 +10,26 @@ use std::io::Cursor;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, State, rejection::JsonRejection},
-    http::{StatusCode, header},
+    extract::{
+        DefaultBodyLimit, Multipart, Path, State, WebSocketUpgrade,
+        rejection::JsonRejection,
+        ws::{CloseFrame, Message, WebSocket},
+    },
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use clap::{Args, ValueEnum};
+use futures_util::{SinkExt, StreamExt};
 use oris_core::{
-    Audio16kMono, Engine, EngineError, SynthOpts, TranscribeOpts, models, split_sentences,
+    Audio16kMono, Engine, EngineError, StreamEvent, StreamSttOpts, StreamingSttSession,
+    SynthOpts, TranscribeOpts, models, split_sentences,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,6 +46,26 @@ const ENGINE_PERMITS: usize = 8;
 /// Audio duration cap (seconds) for the nspeech engine, whose batch
 /// transcribe path is only proven up to 60 s.
 const NSPEECH_MAX_AUDIO_SECS: u64 = 60;
+
+/// Default concurrent streaming-STT WebSocket sessions (each pins one
+/// blocking thread; `--max-stream-sessions` overrides).
+const DEFAULT_MAX_STREAM_SESSIONS: usize = 4;
+/// Default maximum streaming session duration in seconds
+/// (`--stream-max-seconds` overrides). On expiry the session flushes
+/// and closes normally rather than erroring mid-utterance.
+const DEFAULT_STREAM_MAX_SECONDS: u64 = 600;
+
+/// WebSocket transport caps for the streaming route: a single audio
+/// frame at the recommended 100 ms is 3.2 KiB, so these leave ample
+/// headroom while bounding one message/frame.
+const STREAM_WS_MAX_MESSAGE_BYTES: usize = 256 * 1024;
+const STREAM_WS_MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Inbound audio frames buffered between the socket task and the
+/// session thread (about 6.4 s of audio at 100 ms frames).
+const STREAM_INBOUND_CAPACITY: usize = 64;
+/// Outbound events buffered between the session thread and the
+/// socket task.
+const STREAM_OUTBOUND_CAPACITY: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EngineArg {
@@ -89,6 +115,13 @@ pub struct ServeArgs {
     /// Custom TTS model selection (not supported in v0.1.0; oris always loads the registry models from --models-dir).
     #[arg(long)]
     pub tts_model: Option<String>,
+    /// Maximum concurrent streaming STT WebSocket sessions.
+    #[arg(long, default_value_t = DEFAULT_MAX_STREAM_SESSIONS)]
+    pub max_stream_sessions: usize,
+    /// Maximum streaming STT session duration in seconds; on expiry
+    /// the session flushes and closes normally.
+    #[arg(long, default_value_t = DEFAULT_STREAM_MAX_SECONDS)]
+    pub stream_max_seconds: u64,
 }
 
 /// Shared state for every handler.
@@ -108,6 +141,15 @@ pub struct AppState {
     pub max_audio_secs: Option<u64>,
     /// Models directory, for `downloaded` flags on model listings.
     pub models_dir: PathBuf,
+    /// Bounds concurrent streaming STT sessions; acquired before the
+    /// WebSocket upgrade, held for the session's lifetime.
+    pub stream_sessions: Arc<tokio::sync::Semaphore>,
+    /// Concurrent-session limit named in the 503 when exhausted.
+    pub max_stream_sessions: usize,
+    /// Maximum streaming session duration in seconds.
+    pub stream_max_seconds: u64,
+    /// Monotonic counter for session ids (`s1`, `s2`, ...).
+    pub stream_session_counter: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -126,6 +168,10 @@ impl AppState {
             semaphore: Arc::new(tokio::sync::Semaphore::new(ENGINE_PERMITS)),
             max_audio_secs,
             models_dir: PathBuf::from("./models"),
+            stream_sessions: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_STREAM_SESSIONS)),
+            max_stream_sessions: DEFAULT_MAX_STREAM_SESSIONS,
+            stream_max_seconds: DEFAULT_STREAM_MAX_SECONDS,
+            stream_session_counter: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -134,6 +180,7 @@ impl AppState {
 /// the status mapped from the engine error kind. 5xx engine/internal
 /// failures answer with a generic message; the underlying detail is
 /// logged to stderr only.
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -312,6 +359,11 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
             "streaming_stt": info.streaming_stt,
         },
         "voices": voices_json(&state),
+        "streaming": {
+            "stt_ws": "/v1/audio/transcriptions/stream",
+            "stt_ws_available": info.streaming_stt,
+            "pcm_frame_ms": [20, 100],
+        },
         "endpoints": [
             "GET /health",
             "GET /health/ready",
@@ -320,6 +372,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
             "GET /v1/capabilities",
             "GET /v1/audio/voices",
             "POST /v1/audio/transcriptions",
+            "GET /v1/audio/transcriptions/stream",
             "POST /v1/audio/speech",
         ],
     }))
@@ -670,6 +723,594 @@ async fn speech_stream(
     )
         .into_response())
 }
+/// One message from the socket task to the session thread. The
+/// session thread owns all recognizer state and is driven over this
+/// bounded channel (backpressure propagates to the TCP window; no
+/// drop-oldest policy, which would silently corrupt the audio).
+enum StreamInbound {
+    Config(StreamSttOpts),
+    Audio(Vec<f32>),
+    Stop,
+}
+
+/// One message from the session thread back to the socket task.
+#[derive(Debug)]
+enum StreamOutbound {
+    Ready,
+    Event(StreamEvent),
+    Error {
+        kind: &'static str,
+        message: String,
+        close_code: u16,
+    },
+    Done {
+        segments: u64,
+        audio_ms: u64,
+        partials: u64,
+    },
+}
+
+/// Map an engine error from a streaming session to its wire error
+/// kind. Session failures are fatal to the session (close 1011),
+/// not to the server.
+fn engine_error_outbound(err: EngineError) -> StreamOutbound {
+    let message = err.to_string();
+    let kind = match &err {
+        EngineError::InvalidAudio(_) => "invalid_audio",
+        EngineError::Model(_) => "model",
+        EngineError::Inference(_) => "inference",
+        EngineError::UnknownVoice(_) => "unknown_voice",
+        EngineError::Unsupported(_) => "unsupported",
+    };
+    StreamOutbound::Error {
+        kind,
+        message,
+        close_code: 1011,
+    }
+}
+
+fn ws_close(code: u16) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: "".into(),
+    }))
+}
+
+fn stream_error_json(session: &str, kind: &str, message: &str) -> Value {
+    json!({
+        "type": "error",
+        "session": session,
+        "error": { "kind": kind, "message": message },
+    })
+}
+
+fn stream_event_json(session: &str, seq: u64, ev: &StreamEvent) -> Value {
+    match ev {
+        StreamEvent::Partial {
+            text,
+            segment,
+            start_ms,
+            end_ms,
+        } => json!({
+            "type": "partial",
+            "session": session,
+            "seq": seq,
+            "segment": segment,
+            "text": text,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+        }),
+        StreamEvent::Final {
+            text,
+            segment,
+            start_ms,
+            end_ms,
+        } => json!({
+            "type": "final",
+            "session": session,
+            "seq": seq,
+            "segment": segment,
+            "text": text,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+        }),
+    }
+}
+
+/// True when the `Origin` header value names a loopback host (any
+/// port). Browsers always send `Origin` on WebSocket upgrades to
+/// foreign origins; native clients send none and are unaffected.
+/// This stops a public web page from driving a loopback server
+/// through the victim's browser; it is not authentication.
+fn origin_is_loopback(origin: &str) -> bool {
+    let hostport = origin
+        .split("://")
+        .nth(1)
+        .unwrap_or(origin)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    is_loopback_host(host)
+}
+
+/// Validate one client `config` text frame into session options.
+/// Every field is optional; unknown fields are ignored. Errors are
+/// fatal wire errors with close code 1008.
+fn parse_stream_config(frame: &Value) -> Result<StreamSttOpts, StreamOutbound> {
+    let bad = |kind: &'static str, message: String| StreamOutbound::Error {
+        kind,
+        message,
+        close_code: 1008,
+    };
+    let mut opts = StreamSttOpts::default();
+
+    if let Some(rate) = frame.get("sample_rate") {
+        if rate.as_u64() != Some(16_000) {
+            return Err(bad(
+                "bad_sample_rate",
+                format!("expected sample_rate 16000, got {rate}"),
+            ));
+        }
+    }
+    if let Some(encoding) = frame.get("encoding")
+        && encoding.as_str() != Some("pcm_s16le")
+    {
+        return Err(bad(
+            "unsupported_encoding",
+            format!("expected encoding \"pcm_s16le\", got {encoding}"),
+        ));
+    }
+    if let Some(language) = frame.get("language") {
+        let Some(language) = language.as_str() else {
+            return Err(bad(
+                "bad_config",
+                format!("`language` must be a string, got {language}"),
+            ));
+        };
+        let normalized = language.trim().to_ascii_lowercase();
+        if !normalized.is_empty() {
+            if !matches!(normalized.as_str(), "en" | "en-us" | "english") {
+                return Err(bad(
+                    "bad_config",
+                    format!("unsupported language {language:?}: only English (en) is supported"),
+                ));
+            }
+            opts.language = Some(normalized);
+        }
+    }
+    for (field, slot) in [
+        ("endpoint_silence_ms", &mut opts.endpoint_silence_ms),
+        ("max_segment_ms", &mut opts.max_segment_ms),
+    ] {
+        if let Some(v) = frame.get(field) {
+            let Some(v) = v.as_u64() else {
+                return Err(bad(
+                    "bad_config",
+                    format!("`{field}` must be a non-negative integer, got {v}"),
+                ));
+            };
+            *slot = u32::try_from(v).unwrap_or(u32::MAX);
+        }
+    }
+    Ok(opts)
+}
+
+/// Forward session events to the socket task, counting segments and
+/// partials and suppressing empty-text events (adapters already
+/// suppress these; the wire contract is enforced here too). Returns
+/// false when the socket task is gone (client disconnect).
+fn emit_stream_events(
+    outbound: &tokio::sync::mpsc::Sender<StreamOutbound>,
+    events: Vec<StreamEvent>,
+    segments: &mut u64,
+    partials: &mut u64,
+) -> bool {
+    for ev in events {
+        match &ev {
+            StreamEvent::Partial { text, .. } => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                *partials += 1;
+            }
+            StreamEvent::Final { text, .. } => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                *segments += 1;
+            }
+        }
+        if outbound.blocking_send(StreamOutbound::Event(ev)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Session thread: constructs the backend session, emits `ready`,
+/// then drives `push`/`finish` from the inbound channel until
+/// `stop`, disconnect, or the sample cap. Runs entirely on one
+/// `spawn_blocking` thread; nothing per-session crosses threads
+/// except owned chunks and event structs.
+fn stream_session_thread(
+    engine: Arc<dyn Engine>,
+    mut inbound: tokio::sync::mpsc::Receiver<StreamInbound>,
+    outbound: tokio::sync::mpsc::Sender<StreamOutbound>,
+    max_seconds: u64,
+) {
+    let mut session = match engine.start_stt_stream(&StreamSttOpts::default()) {
+        Ok(session) => session,
+        Err(err) => {
+            let _ = outbound.blocking_send(engine_error_outbound(err));
+            return;
+        }
+    };
+    if outbound.blocking_send(StreamOutbound::Ready).is_err() {
+        return;
+    }
+
+    // Wall-clock expiry is handled by the socket task (it sends
+    // `Stop`); this sample cap bounds burst clients that outrun it.
+    let sample_cap = if max_seconds == 0 {
+        usize::MAX
+    } else {
+        (max_seconds.saturating_mul(16_000)) as usize
+    };
+    let mut total_samples: usize = 0;
+    let mut segments: u64 = 0;
+    let mut partials: u64 = 0;
+
+    while let Some(msg) = inbound.blocking_recv() {
+        match msg {
+            StreamInbound::Config(opts) => session.configure(&opts),
+            StreamInbound::Audio(samples) => {
+                total_samples += samples.len();
+                match session.push(&samples) {
+                    Ok(events) => {
+                        if !emit_stream_events(&outbound, events, &mut segments, &mut partials) {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = outbound.blocking_send(engine_error_outbound(err));
+                        return;
+                    }
+                }
+                if total_samples >= sample_cap {
+                    match session.finish() {
+                        Ok(events) => {
+                            if !emit_stream_events(&outbound, events, &mut segments, &mut partials)
+                            {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = outbound.blocking_send(engine_error_outbound(err));
+                            return;
+                        }
+                    }
+                    let _ = outbound.blocking_send(StreamOutbound::Done {
+                        segments,
+                        audio_ms: (total_samples / 16) as u64,
+                        partials,
+                    });
+                    return;
+                }
+            }
+            StreamInbound::Stop => {
+                match session.finish() {
+                    Ok(events) => {
+                        if !emit_stream_events(&outbound, events, &mut segments, &mut partials) {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = outbound.blocking_send(engine_error_outbound(err));
+                        return;
+                    }
+                }
+                let _ = outbound.blocking_send(StreamOutbound::Done {
+                    segments,
+                    audio_ms: (total_samples / 16) as u64,
+                    partials,
+                });
+                return;
+            }
+        }
+    }
+    // Inbound dropped: client disconnect. Abandon the session; all
+    // state is owned here and drops with the thread.
+}
+
+/// Write task for one streaming session: drains outbound events to
+/// the socket in FIFO order, assigning `seq`, and closes the socket
+/// (1000 after `done`, the error's code after an `error`).
+async fn run_stream_write_task(
+    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
+    session_id: String,
+    engine_name: String,
+    mut outbound: tokio::sync::mpsc::Receiver<StreamOutbound>,
+) {
+    let mut seq: u64 = 0;
+    let mut ready_sent = false;
+    while let Some(out) = outbound.recv().await {
+        match out {
+            StreamOutbound::Ready => {
+                if !ready_sent {
+                    ready_sent = true;
+                    let frame = json!({
+                        "type": "ready",
+                        "session": session_id,
+                        "engine": engine_name,
+                        "sample_rate": 16_000,
+                    });
+                    if sink
+                        .send(Message::Text(frame.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            StreamOutbound::Event(ev) => {
+                seq += 1;
+                let frame = stream_event_json(&session_id, seq, &ev);
+                if sink
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            StreamOutbound::Error {
+                kind,
+                message,
+                close_code,
+            } => {
+                let frame = stream_error_json(&session_id, kind, &message);
+                let _ = sink.send(Message::Text(frame.to_string().into())).await;
+                let _ = sink.send(ws_close(close_code)).await;
+                return;
+            }
+            StreamOutbound::Done {
+                segments,
+                audio_ms,
+                partials,
+            } => {
+                let frame = json!({
+                    "type": "done",
+                    "session": session_id,
+                    "segments": segments,
+                    "audio_ms": audio_ms,
+                    "partials": partials,
+                });
+                let _ = sink.send(Message::Text(frame.to_string().into())).await;
+                let _ = sink.send(ws_close(1000)).await;
+                return;
+            }
+        }
+    }
+}
+
+/// Read task for one streaming session (the write half above runs
+/// as its own task, so a full outbound queue can never wedge the
+/// read side and vice versa): reads client frames, converts binary
+/// s16le PCM to f32, validates text frames, and forwards to the
+/// session thread. The wall-clock session deadline fires a `Stop`
+/// here (flush, `done`, close 1000); the session thread's sample
+/// cap covers burst clients. Owns the session-slot permit.
+async fn run_stream_read_task(
+    mut stream: futures_util::stream::SplitStream<WebSocket>,
+    inbound: tokio::sync::mpsc::Sender<StreamInbound>,
+    outbound: tokio::sync::mpsc::Sender<StreamOutbound>,
+    max_seconds: u64,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let mut config_seen = false;
+    let mut audio_started = false;
+    let mut stop_sent = false;
+    let mut deadline = Box::pin(tokio::time::sleep(Duration::from_secs(max_seconds.max(1))));
+
+    loop {
+        tokio::select! {
+            msg = stream.next() => {
+                match msg {
+                    None => return,
+                    Some(Err(_)) => return,
+                    Some(Ok(Message::Close(_))) => return,
+                    Some(Ok(Message::Ping(_))) => {}
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if stop_sent {
+                            continue;
+                        }
+                        audio_started = true;
+                        let samples: Vec<f32> = bytes
+                            .chunks_exact(2)
+                            .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0)
+                            .collect();
+                        if !samples.is_empty()
+                            && inbound.send(StreamInbound::Audio(samples)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        let mut fatal: Option<StreamOutbound> = None;
+                        match serde_json::from_str::<Value>(&text) {
+                            Err(err) => {
+                                fatal = Some(StreamOutbound::Error {
+                                    kind: "bad_config",
+                                    message: format!("malformed JSON frame: {err}"),
+                                    close_code: 1008,
+                                });
+                            }
+                            Ok(frame) => {
+                                match frame.get("type").and_then(Value::as_str) {
+                                    Some("config") => {
+                                        if config_seen || audio_started {
+                                            fatal = Some(StreamOutbound::Error {
+                                                kind: "bad_config",
+                                                message: "config frame must be the first \
+                                                          frame, before any audio"
+                                                    .to_string(),
+                                                close_code: 1008,
+                                            });
+                                        } else {
+                                            config_seen = true;
+                                            match parse_stream_config(&frame) {
+                                                Ok(opts) => {
+                                                    if inbound
+                                                        .send(StreamInbound::Config(opts))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                                Err(out) => fatal = Some(out),
+                                            }
+                                        }
+                                    }
+                                    Some("stop") => {
+                                        if !stop_sent {
+                                            stop_sent = true;
+                                            let _ = inbound.send(StreamInbound::Stop).await;
+                                        }
+                                    }
+                                    Some(other) => {
+                                        fatal = Some(StreamOutbound::Error {
+                                            kind: "bad_config",
+                                            message: format!("unknown frame type `{other}`"),
+                                            close_code: 1008,
+                                        });
+                                    }
+                                    None => {
+                                        fatal = Some(StreamOutbound::Error {
+                                            kind: "bad_config",
+                                            message: "text frame without a `type` field"
+                                                .to_string(),
+                                            close_code: 1008,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(out) = fatal {
+                            // FIFO behind any queued events; the write
+                            // task stops after an Error, so nothing is
+                            // sent after it.
+                            let _ = outbound.send(out).await;
+                            return;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+            _ = &mut deadline => {
+                if !stop_sent {
+                    stop_sent = true;
+                    let _ = inbound.send(StreamInbound::Stop).await;
+                }
+                // Rearm far in the future; the session flushes on the
+                // `Stop` above and the write task closes the socket.
+                deadline = Box::pin(tokio::time::sleep(Duration::from_secs(86_400)));
+            }
+        }
+    }
+}
+
+/// `GET /v1/audio/transcriptions/stream`: WebSocket streaming STT.
+///
+/// Binary frames in are raw little-endian s16le mono PCM at 16 kHz
+/// (recommended 20-100 ms per frame); text frames out are JSON
+/// `ready`/`partial`/`final`/`error`/`done` events. Pre-upgrade
+/// failures reuse the HTTP error envelope: 503 not ready, 501 when
+/// the engine has no streaming model, 503 when the session limit is
+/// exhausted, 403 for a non-loopback `Origin`.
+async fn stream_transcriptions(
+    State(state): State<AppState>,
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && !origin_is_loopback(origin)
+    {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            format!("Origin {origin:?} is not loopback; refusing WebSocket upgrade"),
+        ));
+    }
+    if !state.ready.load(Ordering::SeqCst) {
+        return Err(ApiError::with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_ready",
+            "engine is not ready",
+        ));
+    }
+    if !state.engine.info().streaming_stt {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_IMPLEMENTED,
+            "streaming_unavailable",
+            format!(
+                "streaming STT is not available on engine `{}`: \
+                 no streaming model is loaded; use POST /v1/audio/transcriptions",
+                state.engine_name
+            ),
+        ));
+    }
+    let permit = state
+        .stream_sessions
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::with_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "session_limit",
+                format!(
+                    "streaming session limit reached ({} concurrent sessions)",
+                    state.max_stream_sessions
+                ),
+            )
+        })?;
+
+    let session_id = format!(
+        "s{}",
+        state.stream_session_counter.fetch_add(1, Ordering::SeqCst) + 1
+    );
+    let engine = state.engine.clone();
+    let engine_name = state.engine_name.clone();
+    let max_seconds = state.stream_max_seconds;
+    Ok(ws
+        .max_message_size(STREAM_WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(STREAM_WS_MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let (inbound_tx, inbound_rx) =
+                tokio::sync::mpsc::channel::<StreamInbound>(STREAM_INBOUND_CAPACITY);
+            let (outbound_tx, outbound_rx) =
+                tokio::sync::mpsc::channel::<StreamOutbound>(STREAM_OUTBOUND_CAPACITY);
+            let read_outbound = outbound_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                stream_session_thread(engine, inbound_rx, outbound_tx, max_seconds);
+            });
+            let (sink, stream) = socket.split();
+            tokio::task::spawn(run_stream_write_task(
+                sink,
+                session_id,
+                engine_name,
+                outbound_rx,
+            ));
+            run_stream_read_task(stream, inbound_tx, read_outbound, max_seconds, permit).await;
+        })
+        .into_response())
+}
 
 /// Build the HTTP router. The 50 MiB body limit applies to every route;
 /// keep the router free of a bound socket so tests can drive it with
@@ -683,6 +1324,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/audio/voices", get(list_voices))
         .route("/v1/audio/transcriptions", post(transcriptions))
+        .route(
+            "/v1/audio/transcriptions/stream",
+            get(stream_transcriptions),
+        )
         .route("/v1/audio/speech", post(speech))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -743,6 +1388,12 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     if args.threads == 0 {
         return Err("--threads must be positive, got 0".to_string());
     }
+    if args.max_stream_sessions == 0 {
+        return Err("--max-stream-sessions must be positive, got 0".to_string());
+    }
+    if args.stream_max_seconds == 0 {
+        return Err("--stream-max-seconds must be positive, got 0".to_string());
+    }
     if args.stt_model.is_some() || args.tts_model.is_some() {
         return Err(
             "custom `--stt-model`/`--tts-model` selection is not supported: \
@@ -785,6 +1436,9 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     let mut state = AppState::new(engine, Arc::clone(&ready));
     state.default_voice = args.voice.clone();
     state.models_dir = models_dir_path;
+    state.stream_sessions = Arc::new(tokio::sync::Semaphore::new(args.max_stream_sessions));
+    state.max_stream_sessions = args.max_stream_sessions;
+    state.stream_max_seconds = args.stream_max_seconds;
     ready.store(true, Ordering::SeqCst);
 
     let addr = format!("{}:{}", args.host, args.port);
