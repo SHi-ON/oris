@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SSE batch streaming for transcriptions (`stream=true` multipart
   field): `transcript.text.delta` / `transcript.text.done` events,
   driven by a real streaming session where the engine has one.
+- WebSocket streaming STT endpoint `GET
+  /v1/audio/transcriptions/stream`: binary PCM in, partial/final
+  JSON events out, with hello/ready gating and session limits.
+- Streaming TTS via `"stream": true` on `POST /v1/audio/speech`:
+  PCM sentence-chunked response.
 - OpenAI-style voice aliases (`alloy`, `echo`, `fable`, `onyx`,
   `nova`, `shimmer`, `af_alloy`) accepted by both engines' speech
   route, mapped to each engine's canonical voices.
