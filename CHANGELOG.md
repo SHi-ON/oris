@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `oris serve --auto` downloads missing registry models for the
   selected engine before loading it. `--auto` with `--offline` is a
   startup error.
+- Optional `--warmup` flag for `oris serve`: after loading the engine,
+  runs one tiny "Hello." synthesis with the default voice and one 1 s
+  noise transcription (logging each step's timing) so the first real
+  request avoids lazy-init latency. Off by default; warmup failures
+  warn and do not block startup.
 
 ## [0.1.0] - 2026-12-17
 

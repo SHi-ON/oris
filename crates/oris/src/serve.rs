@@ -132,6 +132,12 @@ pub struct ServeArgs {
     /// Never access the network; model downloads are disabled.
     #[arg(long)]
     pub offline: bool,
+    /// Warm up the engine at startup with one tiny synthesis and one
+    /// 1 s noise transcription, so the first real request does not pay
+    /// lazy-init latency. Off by default; readiness is reported only
+    /// after a requested warmup completes.
+    #[arg(long)]
+    pub warmup: bool,
 }
 
 /// Shared state for every handler.
@@ -1396,6 +1402,101 @@ pub(crate) fn effective_threads(requested: u32) -> u32 {
     effective
 }
 
+/// Text synthesized by [`warmup_engine`]: short enough to be cheap,
+/// long enough to drive the full TTS path.
+const WARMUP_TEXT: &str = "Hello.";
+
+/// Duration of the noise clip transcribed by [`warmup_engine`].
+const WARMUP_STT_SECONDS: u32 = 1;
+
+/// Outcome of one warmup pass. `None` timings mean that step was
+/// skipped (capability or voice absent) or failed; failures are
+/// logged and never abort startup, because warmup is a latency
+/// optimization, not a readiness requirement.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct WarmupReport {
+    synth_ms: Option<u128>,
+    synth_samples: usize,
+    transcribe_ms: Option<u128>,
+    transcript_chars: usize,
+}
+
+/// One second of deterministic white noise at `sample_rate` Hz,
+/// amplitude at most 0.1. Deterministic (fixed-seed LCG) so warmup
+/// cost and input are reproducible; noise rather than silence so the
+/// STT path runs a real decode instead of an early empty-result exit.
+fn warmup_noise(sample_rate: u32, seconds: u32) -> Audio16kMono {
+    let mut state: u32 = 0x1234_5678;
+    let samples = (0..sample_rate.saturating_mul(seconds))
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 16_777_215.0 - 0.5) * 0.2
+        })
+        .collect();
+    Audio16kMono { samples }
+}
+
+/// Run one tiny synthesis ("Hello." with `default_voice`, else the
+/// engine's first voice) and one short noise transcription against
+/// `engine`, logging each step's wall time. Each step is attempted
+/// independently: a failed or skipped synthesis still warms STT and
+/// vice versa. Blocking; callers run it on a blocking thread.
+fn warmup_engine(engine: &dyn Engine, default_voice: Option<&str>) -> WarmupReport {
+    let mut report = WarmupReport::default();
+    let info = engine.info();
+
+    if info.tts_sample_rate.is_some() {
+        let voice = default_voice
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| engine.voices().first().map(|v| v.id.clone()));
+        match voice {
+            Some(voice) => {
+                let started = std::time::Instant::now();
+                match engine.synthesize(WARMUP_TEXT, &voice, &SynthOpts::default()) {
+                    Ok(audio) => {
+                        report.synth_ms = Some(started.elapsed().as_millis());
+                        report.synth_samples = audio.samples.len();
+                        eprintln!(
+                            "oris serve: warmup synth {WARMUP_TEXT:?} voice={voice} \
+                             took {} ms ({} samples @ {} Hz)",
+                            report.synth_ms.unwrap_or_default(),
+                            audio.samples.len(),
+                            audio.sample_rate
+                        );
+                    }
+                    Err(e) => eprintln!(
+                        "oris serve: WARNING: warmup synth failed ({e}); continuing startup"
+                    ),
+                }
+            }
+            None => eprintln!("oris serve: warmup synth skipped (engine has no voices)"),
+        }
+    }
+
+    if info.stt_sample_rate > 0 {
+        let audio = warmup_noise(info.stt_sample_rate, WARMUP_STT_SECONDS);
+        let started = std::time::Instant::now();
+        match engine.transcribe(&audio, &TranscribeOpts::default()) {
+            Ok(transcript) => {
+                report.transcribe_ms = Some(started.elapsed().as_millis());
+                report.transcript_chars = transcript.text.len();
+                eprintln!(
+                    "oris serve: warmup transcribe {} s white noise took {} ms \
+                     ({} transcript chars)",
+                    WARMUP_STT_SECONDS,
+                    report.transcribe_ms.unwrap_or_default(),
+                    transcript.text.len()
+                );
+            }
+            Err(e) => {
+                eprintln!("oris serve: WARNING: warmup transcribe failed ({e}); continuing startup")
+            }
+        }
+    }
+    report
+}
+
 fn load_engine(
     engine_arg: EngineArg,
     threads: u32,
@@ -1630,6 +1731,25 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
         tokio::task::spawn_blocking(move || load_engine(engine_kind, thread_count, &models_dir))
             .await
             .map_err(|e| format!("engine load task failed: {e}"))??;
+
+    if args.warmup {
+        eprintln!("oris serve: warming up engine (--warmup)...");
+        let warm_engine = Arc::clone(&engine);
+        let warm_voice = resolved.voice.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            warmup_engine(&*warm_engine, warm_voice.as_deref())
+        })
+        .await;
+        match joined {
+            Ok(report) => eprintln!(
+                "oris serve: warmup done (synth_ms={:?}, transcribe_ms={:?})",
+                report.synth_ms, report.transcribe_ms
+            ),
+            Err(e) => {
+                eprintln!("oris serve: WARNING: warmup task failed ({e}); continuing startup")
+            }
+        }
+    }
 
     let ready = Arc::new(AtomicBool::new(false));
     let mut state = AppState::new(engine, Arc::clone(&ready));
@@ -1892,6 +2012,141 @@ mod tests {
                 other => Err(EngineError::UnknownVoice(other.to_string())),
             }
         }
+    }
+
+    struct CountingEngine {
+        synth_calls: std::sync::Mutex<Vec<(String, String)>>,
+        transcribe_calls: std::sync::Mutex<Vec<usize>>,
+        fail_synth: bool,
+    }
+
+    impl CountingEngine {
+        fn new(fail_synth: bool) -> Self {
+            Self {
+                synth_calls: std::sync::Mutex::new(Vec::new()),
+                transcribe_calls: std::sync::Mutex::new(Vec::new()),
+                fail_synth,
+            }
+        }
+    }
+
+    impl Engine for CountingEngine {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn info(&self) -> EngineInfo {
+            EngineInfo {
+                stt_sample_rate: 16_000,
+                tts_sample_rate: Some(24_000),
+                streaming_stt: false,
+            }
+        }
+        fn voices(&self) -> Vec<VoiceInfo> {
+            vec![
+                VoiceInfo {
+                    id: "voice-a".into(),
+                    name: "Voice A".into(),
+                },
+                VoiceInfo {
+                    id: "voice-b".into(),
+                    name: "Voice B".into(),
+                },
+            ]
+        }
+        fn transcribe(
+            &self,
+            audio: &Audio16kMono,
+            _opts: &TranscribeOpts,
+        ) -> Result<Transcript, EngineError> {
+            self.transcribe_calls
+                .lock()
+                .unwrap()
+                .push(audio.samples.len());
+            Ok(Transcript {
+                text: "noise".to_string(),
+                engine_ms: 1,
+            })
+        }
+        fn synthesize(
+            &self,
+            text: &str,
+            voice: &str,
+            _opts: &SynthOpts,
+        ) -> Result<SynthAudio, EngineError> {
+            self.synth_calls
+                .lock()
+                .unwrap()
+                .push((text.to_string(), voice.to_string()));
+            if self.fail_synth || !matches!(voice, "voice-a" | "voice-b") {
+                return Err(EngineError::UnknownVoice(voice.to_string()));
+            }
+            Ok(SynthAudio {
+                samples: vec![0.0; 2_400],
+                sample_rate: 24_000,
+            })
+        }
+    }
+
+    #[test]
+    fn warmup_synths_hello_with_default_voice_and_transcribes_noise() {
+        let engine = CountingEngine::new(false);
+        let report = warmup_engine(&engine, None);
+        assert!(report.synth_ms.is_some(), "{report:?}");
+        assert_eq!(report.synth_samples, 2_400);
+        assert!(report.transcribe_ms.is_some(), "{report:?}");
+        assert_eq!(report.transcript_chars, "noise".len());
+        assert_eq!(
+            engine.synth_calls.lock().unwrap().clone(),
+            vec![("Hello.".to_string(), "voice-a".to_string())],
+            "no CLI voice must fall back to voices()[0]"
+        );
+        assert_eq!(
+            engine.transcribe_calls.lock().unwrap().clone(),
+            vec![16_000],
+            "warmup STT input must be 1 s at the engine STT rate"
+        );
+    }
+
+    #[test]
+    fn warmup_explicit_voice_overrides_first_voice() {
+        let engine = CountingEngine::new(false);
+        let report = warmup_engine(&engine, Some("voice-b"));
+        assert!(report.synth_ms.is_some(), "{report:?}");
+        assert_eq!(
+            engine.synth_calls.lock().unwrap().clone(),
+            vec![("Hello.".to_string(), "voice-b".to_string())]
+        );
+    }
+
+    #[test]
+    fn warmup_synth_failure_still_warms_stt_and_reports_none() {
+        let engine = CountingEngine::new(true);
+        let report = warmup_engine(&engine, Some("voice-a"));
+        assert_eq!(report.synth_ms, None, "{report:?}");
+        assert_eq!(report.synth_samples, 0);
+        assert!(report.transcribe_ms.is_some(), "{report:?}");
+        assert_eq!(engine.synth_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            engine.transcribe_calls.lock().unwrap().clone(),
+            vec![16_000]
+        );
+    }
+
+    #[test]
+    fn warmup_noise_is_deterministic_bounded_and_nonconstant() {
+        let a = warmup_noise(16_000, 1);
+        let b = warmup_noise(16_000, 1);
+        assert_eq!(a.samples.len(), 16_000);
+        assert_eq!(a.samples, b.samples);
+        assert!(
+            a.samples.iter().all(|s| s.abs() <= 0.1),
+            "noise amplitude must stay within 0.1"
+        );
+        assert!(
+            a.samples.windows(2).any(|w| w[0] != w[1]),
+            "noise must not be constant (that would be a tone/silence)"
+        );
+        assert_eq!(warmup_noise(16_000, 2).samples.len(), 32_000);
     }
 
     fn router(ready: bool) -> Router {
@@ -2405,6 +2660,7 @@ mod tests {
             max_stream_sessions: DEFAULT_MAX_STREAM_SESSIONS,
             stream_max_seconds: DEFAULT_STREAM_MAX_SECONDS,
             offline: false,
+            warmup: false,
         }
     }
 

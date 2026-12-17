@@ -128,6 +128,20 @@ mod tests {
     }
 
     #[test]
+    fn serve_warmup_flag_parses_and_defaults_off() {
+        let cli = Cli::try_parse_from(["oris", "serve"]).unwrap();
+        let Some(super::Command::Serve(args)) = cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert!(!args.warmup, "warmup must default off");
+        let cli = Cli::try_parse_from(["oris", "serve", "--warmup"]).unwrap();
+        let Some(super::Command::Serve(args)) = cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert!(args.warmup);
+    }
+
+    #[test]
     fn serve_port_in_range_parses() {
         assert!(Cli::try_parse_from(["oris", "serve", "--port", "18080"]).is_ok());
         assert!(Cli::try_parse_from(["oris", "serve", "--port", "65535"]).is_ok());
