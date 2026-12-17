@@ -197,15 +197,36 @@ impl SherpaStreamingStt {
     /// Load only when a complete streaming model is present under
     /// `models_dir`; absent files yield `Ok(None)` so existing engine
     /// loads keep working without the streaming model. A present but
-    /// unloadable model is an error.
+    /// unloadable model degrades the same way (warning on stderr,
+    /// `Ok(None)`): streaming is optional next to batch STT, so a
+    /// broken streaming download must not take the whole engine down
+    /// with it. Invalid `threads` stays a hard error.
     pub(crate) fn load_optional(
         models_dir: &Path,
         threads: i32,
     ) -> Result<Option<Self>, EngineError> {
+        if threads <= 0 {
+            return Err(EngineError::Model(format!(
+                "invalid thread count {threads}: must be a positive explicit value (never 0)"
+            )));
+        }
         if discover(models_dir).is_none() {
             return Ok(None);
         }
-        Self::load(models_dir, threads).map(Some)
+        match Self::load(models_dir, threads) {
+            Ok(streaming) => Ok(Some(streaming)),
+            Err(err) => {
+                eprintln!(
+                    "WARNING: sherpa streaming STT model is present under {} but failed to \
+                     load ({err}); continuing without streaming STT \
+                     (batch transcription remains available; reinstall with \
+                     `oris models download sherpa-streaming-zipformer-en-20M-2023-02-17` \
+                     to fix it)",
+                    models_dir.display()
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Start one session. The English-only model rejects other

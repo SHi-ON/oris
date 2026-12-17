@@ -90,6 +90,15 @@ pub struct SherpaTts {
 }
 
 impl SherpaTts {
+    /// Whether a complete Kokoro set (model files plus lexicon)
+    /// resolves under `models_dir`. A complete-but-corrupt set
+    /// reports `true` so [`SherpaTts::load`] failures stay hard
+    /// errors; missing files (including a missing lexicon) report
+    /// `false`.
+    pub fn model_present(models_dir: &Path) -> bool {
+        resolve_kokoro(models_dir).is_ok()
+    }
+
     /// Load Kokoro int8 from `models_dir` (see module docs for the
     /// expected layout). `threads` is sherpa's explicit `num_threads`
     /// and must be positive.
@@ -155,6 +164,8 @@ impl Engine for SherpaTts {
             stt_sample_rate: 16_000,
             tts_sample_rate: Some(self.sample_rate),
             streaming_stt: false,
+            stt_available: false,
+            tts_available: true,
         }
     }
 

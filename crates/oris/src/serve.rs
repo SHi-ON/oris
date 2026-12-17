@@ -464,11 +464,14 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
             })
         })
         .collect();
-    // The trait requires transcribe+synthesize, but a sherpa instance
-    // loaded STT-only has no TTS rate; only advertise `audio.tts`
-    // when this instance can actually synthesize.
-    let mut capability_list = vec!["audio.stt"];
-    if info.tts_sample_rate.is_some() {
+    // Advertise only the directions this instance actually loaded:
+    // a partial install (STT-only or TTS-only) must not claim the
+    // missing direction.
+    let mut capability_list = Vec::new();
+    if info.stt_available {
+        capability_list.push("audio.stt");
+    }
+    if info.tts_available {
         capability_list.push("audio.tts");
     }
     Json(json!({
@@ -483,6 +486,8 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
             "stt_sample_rate": info.stt_sample_rate,
             "tts_sample_rate": info.tts_sample_rate,
             "streaming_stt": info.streaming_stt,
+            "stt_available": info.stt_available,
+            "tts_available": info.tts_available,
         },
         "models": manifest_models,
         "models_by_capability": by_capability,
@@ -519,7 +524,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         "streaming": {
             "stt_ws": "/v1/audio/transcriptions/stream",
             "stt_ws_available": info.streaming_stt,
-            "stt_available": info.streaming_stt,
+            "stt_available": info.stt_available,
             "pcm_frame_ms": [20, 100],
             "stt_sse": "POST /v1/audio/transcriptions with multipart stream=true",
             "stt_sse_events": [
@@ -527,7 +532,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
                 "transcript.text.done",
                 "error",
             ],
-            "tts_available": info.tts_sample_rate.is_some(),
+            "tts_available": info.tts_available,
             "tts_stream_format": "pcm",
             "models": streaming_models,
             "max_sessions": state.max_stream_sessions,
@@ -2083,7 +2088,7 @@ fn load_engine(
         EngineArg::Sherpa => {
             #[cfg(feature = "sherpa")]
             {
-                let engine = oris_sherpa::SherpaEngine::load(models_dir, threads)
+                let engine = oris_sherpa::SherpaEngine::load_partial(models_dir, threads)
                     .map_err(|e| e.to_string())?;
                 Ok(Arc::new(engine))
             }
@@ -2676,6 +2681,8 @@ mod tests {
                 stt_sample_rate: 16_000,
                 tts_sample_rate: Some(24_000),
                 streaming_stt: false,
+                stt_available: true,
+                tts_available: true,
             }
         }
         fn voices(&self) -> Vec<VoiceInfo> {
@@ -2747,6 +2754,8 @@ mod tests {
                 stt_sample_rate: 16_000,
                 tts_sample_rate: Some(24_000),
                 streaming_stt: false,
+                stt_available: true,
+                tts_available: true,
             }
         }
         fn voices(&self) -> Vec<VoiceInfo> {
@@ -3415,6 +3424,8 @@ mod tests {
                 stt_sample_rate: 16_000,
                 tts_sample_rate: None,
                 streaming_stt: false,
+                stt_available: true,
+                tts_available: false,
             }
         }
         fn voices(&self) -> Vec<VoiceInfo> {
@@ -4094,6 +4105,8 @@ mod tests {
                 stt_sample_rate: 16_000,
                 tts_sample_rate: Some(24_000),
                 streaming_stt: true,
+                stt_available: true,
+                tts_available: true,
             }
         }
         fn voices(&self) -> Vec<VoiceInfo> {
@@ -4186,6 +4199,8 @@ mod tests {
                 stt_sample_rate: 16_000,
                 tts_sample_rate: Some(24_000),
                 streaming_stt: true,
+                stt_available: true,
+                tts_available: true,
             }
         }
         fn voices(&self) -> Vec<VoiceInfo> {
@@ -4236,6 +4251,8 @@ mod tests {
                 stt_sample_rate: 16_000,
                 tts_sample_rate: Some(24_000),
                 streaming_stt: true,
+                stt_available: true,
+                tts_available: true,
             }
         }
         fn voices(&self) -> Vec<VoiceInfo> {

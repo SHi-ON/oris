@@ -83,6 +83,57 @@ impl SherpaEngine {
             streaming: None,
         })
     }
+
+    /// Load whichever halves are installed under `models_dir`, for
+    /// the serve path: a half whose model files are missing degrades
+    /// to `None` (with a stderr warning naming the download command)
+    /// while the other half keeps serving; a half that is present
+    /// but unloadable (corrupt files) is a hard error, as is having
+    /// no half at all. Absent degrades, broken fails. The optional
+    /// streaming model follows [`SherpaStreamingStt::load_optional`]
+    /// (absent or broken both degrade to no streaming).
+    pub fn load_partial(models_dir: &Path, threads: i32) -> Result<Self, EngineError> {
+        if threads <= 0 {
+            return Err(EngineError::Model(format!(
+                "invalid thread count {threads}: must be a positive explicit value (never 0)"
+            )));
+        }
+        let stt = if SherpaStt::model_present(models_dir) {
+            Some(SherpaStt::load(models_dir, threads)?)
+        } else {
+            eprintln!(
+                "WARNING: sherpa STT model not found under {}; transcriptions will \
+                 return 501 until it is installed: \
+                 `oris models download sherpa-whisper-tiny-en`",
+                models_dir.display()
+            );
+            None
+        };
+        let tts = if SherpaTts::model_present(models_dir) {
+            Some(SherpaTts::load(models_dir, threads)?)
+        } else {
+            eprintln!(
+                "WARNING: sherpa TTS model not found under {}; speech synthesis will \
+                 return 501 until it is installed: \
+                 `oris models download sherpa-kokoro-int8-en sherpa-lexicon-en-us`",
+                models_dir.display()
+            );
+            None
+        };
+        if stt.is_none() && tts.is_none() {
+            return Err(EngineError::Model(format!(
+                "no sherpa models found under {}: run \
+                 `oris models download sherpa-whisper-tiny-en sherpa-kokoro-int8-en \
+                 sherpa-lexicon-en-us` (or serve with `--auto`)",
+                models_dir.display()
+            )));
+        }
+        Ok(Self {
+            stt,
+            tts,
+            streaming: SherpaStreamingStt::load_optional(models_dir, threads)?,
+        })
+    }
 }
 
 impl Engine for SherpaEngine {
@@ -91,15 +142,13 @@ impl Engine for SherpaEngine {
     }
 
     fn info(&self) -> EngineInfo {
-        let mut info = EngineInfo {
-            stt_sample_rate: 16_000,
-            tts_sample_rate: None,
+        EngineInfo {
+            stt_sample_rate: if self.stt.is_some() { 16_000 } else { 0 },
+            tts_sample_rate: self.tts.as_ref().and_then(|tts| tts.info().tts_sample_rate),
             streaming_stt: self.streaming.is_some(),
-        };
-        if let Some(tts) = &self.tts {
-            info.tts_sample_rate = tts.info().tts_sample_rate;
+            stt_available: self.stt.is_some(),
+            tts_available: self.tts.is_some(),
         }
-        info
     }
 
     fn voices(&self) -> Vec<VoiceInfo> {
@@ -114,7 +163,9 @@ impl Engine for SherpaEngine {
         match &self.stt {
             Some(stt) => stt.transcribe(audio, opts),
             None => Err(EngineError::Unsupported(
-                "SherpaEngine has no STT model loaded".into(),
+                "sherpa STT is not available: no STT model is loaded \
+                 (sherpa-whisper-tiny-en); run `oris models download \
+                 sherpa-whisper-tiny-en` and restart".into(),
             )),
         }
     }
@@ -128,7 +179,9 @@ impl Engine for SherpaEngine {
         match &self.tts {
             Some(tts) => tts.synthesize(text, voice, opts),
             None => Err(EngineError::Unsupported(
-                "SherpaEngine has no TTS model loaded".into(),
+                "sherpa TTS is not available: no TTS model is loaded \
+                 (sherpa-kokoro-int8-en); run `oris models download \
+                 sherpa-kokoro-int8-en sherpa-lexicon-en-us` and restart".into(),
             )),
         }
     }

@@ -300,6 +300,8 @@ impl Engine for NspeechEngine {
             stt_sample_rate: 16_000,
             tts_sample_rate: Some(24_000),
             streaming_stt: true,
+            stt_available: true,
+            tts_available: true,
         }
     }
 

@@ -139,6 +139,15 @@ fn resolve_whisper_dir(models_dir: &Path) -> Result<PathBuf, EngineError> {
 }
 
 impl SherpaStt {
+    /// Whether a complete whisper model set resolves under
+    /// `models_dir` (every required file present in one candidate
+    /// dir). A partial or corrupt set reports `false` here only when
+    /// files are missing; a complete-but-corrupt set reports `true`
+    /// so [`SherpaStt::load`] failures stay hard errors.
+    pub fn model_present(models_dir: &Path) -> bool {
+        resolve_whisper_dir(models_dir).is_ok()
+    }
+
     /// Load the STT recognizer once. `threads` is passed explicitly to
     /// sherpa-onnx and must be positive (never 0/auto).
     pub fn load(models_dir: &Path, threads: i32) -> Result<Self, EngineError> {
@@ -195,6 +204,8 @@ impl Engine for SherpaStt {
             stt_sample_rate: 16000,
             tts_sample_rate: None,
             streaming_stt: false,
+            stt_available: true,
+            tts_available: false,
         }
     }
 

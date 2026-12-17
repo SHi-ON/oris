@@ -84,11 +84,20 @@ impl Default for SynthOpts {
 }
 
 /// Static capabilities of an engine instance.
+///
+/// `stt_available` / `tts_available` report which directions this
+/// instance actually loaded a model for: an engine serving a partial
+/// install (STT-only or TTS-only) reports the missing direction
+/// `false`, and calls in that direction return
+/// [`EngineError::Unsupported`] naming the missing model instead of
+/// failing as a model error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineInfo {
     pub stt_sample_rate: u32,
     pub tts_sample_rate: Option<u32>,
     pub streaming_stt: bool,
+    pub stt_available: bool,
+    pub tts_available: bool,
 }
 
 /// A named TTS voice offered by an engine.
@@ -262,6 +271,8 @@ mod tests {
                 stt_sample_rate: 16000,
                 tts_sample_rate: None,
                 streaming_stt: false,
+                stt_available: true,
+                tts_available: false,
             }
         }
         fn voices(&self) -> Vec<VoiceInfo> {
@@ -313,6 +324,8 @@ mod tests {
                 stt_sample_rate: 16000,
                 tts_sample_rate: Some(24000),
                 streaming_stt: false,
+                stt_available: false,
+                tts_available: true,
             }
         }
         fn voices(&self) -> Vec<VoiceInfo> {
