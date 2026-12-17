@@ -380,6 +380,12 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
             "stt_ws": "/v1/audio/transcriptions/stream",
             "stt_ws_available": info.streaming_stt,
             "pcm_frame_ms": [20, 100],
+            "stt_sse": "POST /v1/audio/transcriptions with multipart stream=true",
+            "stt_sse_events": [
+                "transcript.text.delta",
+                "transcript.text.done",
+                "error",
+            ],
         },
         "endpoints": [
             "GET /health",
@@ -449,6 +455,7 @@ async fn transcriptions(
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut language: Option<String> = None;
     let mut response_format: Option<String> = None;
+    let mut stream_flag = false;
     while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
         let name = field.name().map(str::to_string);
         match name.as_deref() {
@@ -460,6 +467,10 @@ async fn transcriptions(
             }
             Some("response_format") => {
                 response_format = Some(field.text().await.map_err(multipart_error)?);
+            }
+            Some("stream") => {
+                let value = field.text().await.map_err(multipart_error)?;
+                stream_flag = parse_stream_flag(&value)?;
             }
             Some(
                 "model"
@@ -474,7 +485,7 @@ async fn transcriptions(
                 return Err(ApiError::bad_request(format!(
                     "unknown multipart field `{other}`: expected `file`, `language`, \
                      `model`, `prompt`, `temperature`, `timestamp_granularities`, \
-                     or `response_format`"
+                     `response_format`, or `stream`"
                 )));
             }
             None => {
@@ -512,13 +523,41 @@ async fn transcriptions(
     } else {
         None
     };
-    let _permit = acquire_engine_permit(&state)?;
+    let permit = acquire_engine_permit(&state)?;
+    if stream_flag && state.engine_name != "sherpa" {
+        // Streaming engines (nspeech): drive a real StreamSession over
+        // the uploaded audio and map its partial/final events to SSE
+        // deltas. The session starts before any SSE byte is sent, so
+        // a start failure is still a normal JSON error; an
+        // Unsupported start falls through to the batch SSE path.
+        let engine = state.engine.clone();
+        let session_language = language.clone();
+        let started = tokio::task::spawn_blocking(move || {
+            engine.start_stt_stream(&StreamSttOpts {
+                language: session_language,
+                ..StreamSttOpts::default()
+            })
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("stream session task failed: {e}")))?;
+        match started {
+            Ok(session) => return Ok(transcriptions_sse_stream(session, audio, permit)),
+            Err(EngineError::Unsupported(_)) => {}
+            Err(err) => return Err(ApiError::from(err)),
+        }
+    }
+    let _permit = permit;
     let engine = state.engine.clone();
     let opts = TranscribeOpts { language };
     let transcript = tokio::task::spawn_blocking(move || engine.transcribe(&audio, &opts))
         .await
         .map_err(|e| ApiError::internal(format!("transcription task failed: {e}")))?
         .map_err(ApiError::from)?;
+    if stream_flag {
+        // Batch SSE (sherpa, or a streaming start that answered
+        // Unsupported): the whole transcript in one delta, then done.
+        return Ok(sse_batch_response(&transcript.text));
+    }
     match format {
         "text" => Ok((
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -662,6 +701,249 @@ async fn subtitle_cues(
         ))),
         Err(e) => Err(ApiError::from(e)),
     }
+}
+
+/// Parse the multipart `stream` field of the transcriptions route:
+/// `"true"`/`"1"` stream, `"false"`/`"0"`/empty do not, anything
+/// else is a 400 naming the value.
+fn parse_stream_flag(value: &str) -> Result<bool, ApiError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" | "" => Ok(false),
+        other => Err(ApiError::bad_request(format!(
+            "invalid `stream` value `{other}`: expected `true` or `false`"
+        ))),
+    }
+}
+
+/// Audio pushed per streaming-session step on the SSE route
+/// (100 ms at 16 kHz; adapters slice further internally).
+const SSE_PUSH_SAMPLES: usize = 1_600;
+
+/// One SSE frame: `event: <event>\ndata: <json>\n\n`. The JSON is
+/// single-line by construction (`serde_json` escapes newlines).
+fn sse_frame(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+fn sse_delta_frame(delta: &str) -> String {
+    sse_frame(
+        "transcript.text.delta",
+        &json!({ "type": "transcript.text.delta", "delta": delta }),
+    )
+}
+
+fn sse_done_frame(text: &str) -> String {
+    sse_frame(
+        "transcript.text.done",
+        &json!({ "type": "transcript.text.done", "text": text }),
+    )
+}
+
+/// Mid-stream failure frame, sent after the SSE headers are already
+/// on the wire (pre-stream failures stay normal JSON errors):
+/// `event: error`, data `{"type":"error","error":{"kind","message"}}`.
+fn sse_error_frame(kind: &str, message: &str) -> String {
+    sse_frame(
+        "error",
+        &json!({
+            "type": "error",
+            "error": { "kind": kind, "message": message },
+        }),
+    )
+}
+
+/// SSE response framing shared by the batch and streaming paths:
+/// `text/event-stream`, no proxy caching/buffering.
+fn sse_response(body: Body) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONNECTION, "keep-alive"),
+            (
+                axum::http::HeaderName::from_static("x-accel-buffering"),
+                "no",
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Batch SSE body: one `transcript.text.delta` carrying the whole
+/// transcript (omitted when it is empty), then
+/// `transcript.text.done` with the authoritative full text. This is
+/// the sherpa path and the fallback for engines without a streaming
+/// session: the offline recognizer decodes in one pass, so partials
+/// would be fabricated replays — none are emitted.
+fn sse_batch_response(text: &str) -> Response {
+    let mut frames = String::new();
+    if !text.is_empty() {
+        frames.push_str(&sse_delta_frame(text));
+    }
+    frames.push_str(&sse_done_frame(text));
+    sse_response(Body::from(frames))
+}
+
+/// Incremental text to emit for one segment event. Core stream
+/// events carry the segment's full current text, never a delta, so
+/// the already-emitted prefix is subtracted; a revised text that no
+/// longer extends the emitted prefix is emitted whole (the closing
+/// `transcript.text.done` text remains authoritative).
+fn sse_suffix_delta<'t>(emitted: &str, text: &'t str) -> &'t str {
+    text.strip_prefix(emitted).unwrap_or(text)
+}
+
+/// Maps core streaming events to SSE delta text. Partials/finals
+/// are segment-local full texts; deltas are the not-yet-emitted
+/// suffix of the current segment, with a single space joining a
+/// new segment to the text already emitted. Finals accumulate the
+/// full transcript returned by [`SseDeltaMapper::finish_text`].
+#[derive(Default)]
+struct SseDeltaMapper {
+    current_segment: Option<u32>,
+    emitted_in_segment: String,
+    segment_emitting: bool,
+    emitted_any: bool,
+    committed: String,
+    last_segment_text: String,
+}
+
+impl SseDeltaMapper {
+    /// Delta text to emit for `ev`, or `None` when it carries no
+    /// new text (duplicate partial, empty final).
+    fn on_event(&mut self, ev: &StreamEvent) -> Option<String> {
+        let (text, segment) = match ev {
+            StreamEvent::Partial { text, segment, .. } => (text, *segment),
+            StreamEvent::Final { text, segment, .. } => (text, *segment),
+        };
+        if self.current_segment != Some(segment) {
+            self.current_segment = Some(segment);
+            self.emitted_in_segment.clear();
+            self.segment_emitting = false;
+        }
+        let suffix = sse_suffix_delta(&self.emitted_in_segment, text);
+        let mut delta = None;
+        if !suffix.is_empty() {
+            let mut out = String::new();
+            if self.emitted_any && !self.segment_emitting && !suffix.starts_with(' ') {
+                out.push(' ');
+            }
+            out.push_str(suffix);
+            delta = Some(out);
+            self.segment_emitting = true;
+            self.emitted_any = true;
+        }
+        self.emitted_in_segment = text.clone();
+        self.last_segment_text = text.clone();
+        if matches!(ev, StreamEvent::Final { .. }) {
+            let committed_text = text.trim();
+            if !committed_text.is_empty() {
+                if !self.committed.is_empty() {
+                    self.committed.push(' ');
+                }
+                self.committed.push_str(committed_text);
+            }
+            self.current_segment = None;
+            self.emitted_in_segment.clear();
+            self.segment_emitting = false;
+        }
+        delta
+    }
+
+    /// Authoritative full text for `transcript.text.done`: the
+    /// joined segment finals, or the last segment text when a
+    /// session ended on partials only.
+    fn finish_text(&self) -> String {
+        if !self.committed.is_empty() {
+            self.committed.clone()
+        } else {
+            self.last_segment_text.clone()
+        }
+    }
+}
+
+/// Engine-error wire kind shared by the WebSocket and SSE error
+/// shapes.
+fn engine_error_kind(err: &EngineError) -> &'static str {
+    match err {
+        EngineError::InvalidAudio(_) => "invalid_audio",
+        EngineError::Model(_) => "model",
+        EngineError::Inference(_) => "inference",
+        EngineError::UnknownVoice(_) => "unknown_voice",
+        EngineError::Unsupported(_) => "unsupported",
+    }
+}
+
+/// Producer for the streaming SSE route: pushes the uploaded audio
+/// through one session in 100 ms steps on this blocking thread and
+/// forwards delta frames over `tx`, then the done frame. A push/
+/// finish failure sends one error frame and ends the stream (the
+/// accepted cost of HTTP streaming, as on the speech route); a
+/// dropped receiver (client disconnect) ends the thread silently.
+fn run_sse_session(
+    mut session: Box<dyn oris_core::StreamingSttSession>,
+    audio: Audio16kMono,
+    tx: tokio::sync::mpsc::Sender<String>,
+) {
+    let mut mapper = SseDeltaMapper::default();
+    let emit = |events: &[StreamEvent], mapper: &mut SseDeltaMapper| -> bool {
+        for ev in events {
+            if let Some(delta) = mapper.on_event(ev)
+                && tx.blocking_send(sse_delta_frame(&delta)).is_err()
+            {
+                return false;
+            }
+        }
+        true
+    };
+    for chunk in audio.samples.chunks(SSE_PUSH_SAMPLES) {
+        match session.push(chunk) {
+            Ok(events) => {
+                if !emit(&events, &mut mapper) {
+                    return;
+                }
+            }
+            Err(err) => {
+                eprintln!("oris serve: SSE transcription stream failed: {err}");
+                let _ =
+                    tx.blocking_send(sse_error_frame(engine_error_kind(&err), &err.to_string()));
+                return;
+            }
+        }
+    }
+    match session.finish() {
+        Ok(events) => {
+            if !emit(&events, &mut mapper) {
+                return;
+            }
+        }
+        Err(err) => {
+            eprintln!("oris serve: SSE transcription stream failed: {err}");
+            let _ = tx.blocking_send(sse_error_frame(engine_error_kind(&err), &err.to_string()));
+            return;
+        }
+    }
+    let _ = tx.blocking_send(sse_done_frame(&mapper.finish_text()));
+}
+
+/// Streaming SSE response: the session producer above feeds a
+/// bounded channel drained as the body; the engine permit rides in
+/// the body stream so it is held for the stream's lifetime.
+fn transcriptions_sse_stream(
+    session: Box<dyn oris_core::StreamingSttSession>,
+    audio: Audio16kMono,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(16);
+    tokio::task::spawn_blocking(move || run_sse_session(session, audio, tx));
+    let stream = futures_util::stream::unfold((rx, permit), |(mut rx, permit)| async move {
+        rx.recv()
+            .await
+            .map(|frame| (Ok::<String, std::convert::Infallible>(frame), (rx, permit)))
+    });
+    sse_response(Body::from_stream(stream))
 }
 
 #[derive(Debug, Deserialize)]
@@ -905,14 +1187,8 @@ enum StreamOutbound {
 /// kind. Session failures are fatal to the session (close 1011),
 /// not to the server.
 fn engine_error_outbound(err: EngineError) -> StreamOutbound {
+    let kind = engine_error_kind(&err);
     let message = err.to_string();
-    let kind = match &err {
-        EngineError::InvalidAudio(_) => "invalid_audio",
-        EngineError::Model(_) => "model",
-        EngineError::Inference(_) => "inference",
-        EngineError::UnknownVoice(_) => "unknown_voice",
-        EngineError::Unsupported(_) => "unsupported",
-    };
     StreamOutbound::Error {
         kind,
         message,
@@ -3457,6 +3733,346 @@ mod tests {
             Arc::new(StubStreamEngine),
             Arc::new(AtomicBool::new(ready)),
         ))
+    }
+
+    // -- SSE batch streaming (`stream=true`) --
+
+    /// Prefix-growing fake session for the SSE route: each push
+    /// extends the segment text, finish commits the full sentence.
+    struct SseStubSession {
+        pushes: usize,
+    }
+
+    impl StreamingSttSession for SseStubSession {
+        fn push(&mut self, _samples: &[f32]) -> Result<Vec<StreamEvent>, EngineError> {
+            self.pushes += 1;
+            let text = match self.pushes {
+                1 => "hello",
+                2 => "hello from",
+                _ => "hello from stub",
+            };
+            Ok(vec![StreamEvent::Partial {
+                text: text.into(),
+                segment: 1,
+                start_ms: 0,
+                end_ms: 0,
+            }])
+        }
+        fn finish(&mut self) -> Result<Vec<StreamEvent>, EngineError> {
+            Ok(vec![StreamEvent::Final {
+                text: "hello from stub stream".into(),
+                segment: 1,
+                start_ms: 0,
+                end_ms: 0,
+            }])
+        }
+    }
+
+    /// Non-sherpa stub engine with a streaming session (the nspeech
+    /// shape): SSE must come from its session events, not batch.
+    struct SseStubEngine;
+
+    impl Engine for SseStubEngine {
+        fn name(&self) -> &str {
+            "stub-sse"
+        }
+        fn info(&self) -> EngineInfo {
+            EngineInfo {
+                stt_sample_rate: 16_000,
+                tts_sample_rate: Some(24_000),
+                streaming_stt: true,
+            }
+        }
+        fn voices(&self) -> Vec<VoiceInfo> {
+            vec![VoiceInfo {
+                id: "voice-a".into(),
+                name: "Voice A".into(),
+            }]
+        }
+        fn transcribe(
+            &self,
+            _audio: &Audio16kMono,
+            _opts: &TranscribeOpts,
+        ) -> Result<Transcript, EngineError> {
+            Ok(Transcript {
+                text: "batch should not be used".into(),
+                engine_ms: 1,
+            })
+        }
+        fn synthesize(
+            &self,
+            _text: &str,
+            _voice: &str,
+            _opts: &SynthOpts,
+        ) -> Result<SynthAudio, EngineError> {
+            Ok(SynthAudio {
+                samples: vec![0.0; 2_400],
+                sample_rate: 24_000,
+            })
+        }
+        fn start_stt_stream(
+            &self,
+            _opts: &StreamSttOpts,
+        ) -> Result<Box<dyn StreamingSttSession>, EngineError> {
+            Ok(Box::new(SseStubSession { pushes: 0 }))
+        }
+    }
+
+    /// Sherpa-named stub: batch transcribe wins even though a
+    /// streaming session exists (its text must never appear).
+    struct SherpaStubEngine;
+
+    impl Engine for SherpaStubEngine {
+        fn name(&self) -> &str {
+            "sherpa"
+        }
+        fn info(&self) -> EngineInfo {
+            EngineInfo {
+                stt_sample_rate: 16_000,
+                tts_sample_rate: Some(24_000),
+                streaming_stt: true,
+            }
+        }
+        fn voices(&self) -> Vec<VoiceInfo> {
+            vec![VoiceInfo {
+                id: "voice-a".into(),
+                name: "Voice A".into(),
+            }]
+        }
+        fn transcribe(
+            &self,
+            _audio: &Audio16kMono,
+            _opts: &TranscribeOpts,
+        ) -> Result<Transcript, EngineError> {
+            Ok(Transcript {
+                text: "hello from sherpa stub".into(),
+                engine_ms: 1,
+            })
+        }
+        fn synthesize(
+            &self,
+            _text: &str,
+            _voice: &str,
+            _opts: &SynthOpts,
+        ) -> Result<SynthAudio, EngineError> {
+            Ok(SynthAudio {
+                samples: vec![0.0; 2_400],
+                sample_rate: 24_000,
+            })
+        }
+        fn start_stt_stream(
+            &self,
+            _opts: &StreamSttOpts,
+        ) -> Result<Box<dyn StreamingSttSession>, EngineError> {
+            Ok(Box::new(FakeStreamSession { total_samples: 0 }))
+        }
+    }
+
+    /// Parse an SSE body into (event, data JSON) pairs.
+    fn parse_sse(body: &[u8]) -> Vec<(String, Value)> {
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        text.split("\n\n")
+            .filter(|frame| !frame.is_empty())
+            .map(|frame| {
+                let mut event = String::new();
+                let mut data = None;
+                for line in frame.lines() {
+                    if let Some(rest) = line.strip_prefix("event: ") {
+                        event = rest.to_string();
+                    } else if let Some(rest) = line.strip_prefix("data: ") {
+                        data = Some(serde_json::from_str(rest).unwrap());
+                    }
+                }
+                (event, data.expect("SSE frame without data"))
+            })
+            .collect()
+    }
+
+    async fn sse_request(
+        engine: Arc<dyn Engine>,
+        fields: &[(&str, &str)],
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let router = build_router(AppState::new(engine, Arc::new(AtomicBool::new(true))));
+        // 4_800 frames at 1_600 samples/push = exactly 3 pushes.
+        let wav = wav_bytes(16_000, 1, 4_800);
+        let (boundary, body) = multipart_wav_with_fields(&wav, fields);
+        send(router, transcribe_request(&boundary, body)).await
+    }
+
+    #[tokio::test]
+    async fn transcriptions_sse_streaming_session_deltas_then_done() {
+        let (status, headers, body) =
+            sse_request(Arc::new(SseStubEngine), &[("stream", "true")]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+        let events = parse_sse(&body);
+        let types: Vec<&str> = events
+            .iter()
+            .map(|(_, data)| data["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "transcript.text.delta",
+                "transcript.text.delta",
+                "transcript.text.delta",
+                "transcript.text.delta",
+                "transcript.text.done",
+            ],
+            "{events:?}"
+        );
+        for (event, data) in &events {
+            assert_eq!(event, data["type"].as_str().unwrap(), "{data}");
+        }
+        let concatenated: String = events[..4]
+            .iter()
+            .map(|(_, data)| data["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(concatenated, "hello from stub stream");
+        assert_eq!(events[4].1["text"], "hello from stub stream");
+        assert!(!String::from_utf8_lossy(&body).contains("batch should not be used"));
+    }
+
+    #[tokio::test]
+    async fn transcriptions_sse_sherpa_single_delta() {
+        let (status, headers, body) =
+            sse_request(Arc::new(SherpaStubEngine), &[("stream", "true")]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+        let events = parse_sse(&body);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].0, "transcript.text.delta");
+        assert_eq!(events[0].1["delta"], "hello from sherpa stub");
+        assert_eq!(events[1].0, "transcript.text.done");
+        assert_eq!(events[1].1["text"], "hello from sherpa stub");
+        assert!(!String::from_utf8_lossy(&body).contains("hello from stub stream"));
+    }
+
+    #[tokio::test]
+    async fn transcriptions_sse_stream_false_stays_json_and_bad_value_400() {
+        let (status, headers, body) =
+            sse_request(Arc::new(SseStubEngine), &[("stream", "false")]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("application/json"),
+            "{headers:?}"
+        );
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["text"], "batch should not be used");
+
+        let (status, _, body) =
+            sse_request(Arc::new(SseStubEngine), &[("stream", "yesplease")]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("yesplease"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn sse_mapper_segments_and_revision() {
+        let ev = |text: &str, segment: u32, final_: bool| {
+            if final_ {
+                StreamEvent::Final {
+                    text: text.into(),
+                    segment,
+                    start_ms: 0,
+                    end_ms: 0,
+                }
+            } else {
+                StreamEvent::Partial {
+                    text: text.into(),
+                    segment,
+                    start_ms: 0,
+                    end_ms: 0,
+                }
+            }
+        };
+        let mut mapper = SseDeltaMapper::default();
+        let mut deltas = Vec::new();
+        for event in [
+            ev("ask not", 1, false),
+            ev("ask not what", 1, true),
+            ev("your country", 2, false),
+            ev("your country can", 2, true),
+        ] {
+            if let Some(delta) = mapper.on_event(&event) {
+                deltas.push(delta);
+            }
+        }
+        assert_eq!(deltas, ["ask not", " what", " your country", " can"]);
+        assert_eq!(mapper.finish_text(), "ask not what your country can");
+
+        // A revised partial that no longer extends the emitted
+        // prefix is emitted whole; finals stay authoritative.
+        let mut mapper = SseDeltaMapper::default();
+        assert_eq!(
+            mapper.on_event(&ev("hello XYZ", 1, false)).as_deref(),
+            Some("hello XYZ")
+        );
+        assert_eq!(
+            mapper.on_event(&ev("hello from", 1, false)).as_deref(),
+            Some("hello from")
+        );
+        assert_eq!(
+            mapper.on_event(&ev("hello from stub", 1, true)).as_deref(),
+            Some(" stub")
+        );
+        assert_eq!(mapper.finish_text(), "hello from stub");
+    }
+
+    #[test]
+    fn sse_error_frame_shape() {
+        let frame = sse_error_frame("inference", "boom");
+        assert!(frame.starts_with("event: error\ndata: "), "{frame}");
+        assert!(frame.ends_with("\n\n"), "{frame}");
+        let data: Value = serde_json::from_str(
+            frame
+                .lines()
+                .nth(1)
+                .unwrap()
+                .strip_prefix("data: ")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["type"], "error");
+        assert_eq!(data["error"]["kind"], "inference");
+        assert_eq!(data["error"]["message"], "boom");
+    }
+
+    #[tokio::test]
+    async fn capabilities_advertise_transcription_sse() {
+        let (status, _, body) = send(
+            router(true),
+            Request::builder()
+                .uri("/v1/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v["streaming"]["stt_sse"],
+            "POST /v1/audio/transcriptions with multipart stream=true"
+        );
+        assert_eq!(v["streaming"]["stt_sse_events"][0], "transcript.text.delta");
+        assert_eq!(v["streaming"]["stt_sse_events"][1], "transcript.text.done");
     }
 
     /// Connect expecting the upgrade to be refused pre-upgrade;
