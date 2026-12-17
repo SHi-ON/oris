@@ -275,6 +275,13 @@ Notes:
 A few details of the recorded files are worth knowing when interpreting
 the tables above:
 
+- Erratum (server-mode nspeech TTS): the stageB server-mode nspeech
+  TTS figures did not reproduce at their published values. Two clean
+  reruns measured about 15% slower (voxline p50 3590 ms, RTF 1.064 at
+  n=20; 3573 ms, RTF 1.059 at n=5) than the published p50 of 3119 ms
+  (RTF 0.924), while the paired engine-mode figure reproduced within
+  +1.3%. Treat the published server-mode nspeech TTS numbers as
+  optimistic by roughly 15%.
 - Each server file contains two cells at concurrency 1 for the same
   fixture: a latency cell, which carries an `http_overhead_ms` value,
   and a concurrency-window cell, which does not. The presence of the

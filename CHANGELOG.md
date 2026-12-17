@@ -17,6 +17,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   noise transcription (logging each step's timing) so the first real
   request avoids lazy-init latency. Off by default; warmup failures
   warn and do not block startup.
+- `oris.yaml` config file support for `oris serve` (flag > env >
+  file > default precedence for engine, threads, host, port, models
+  directory, voice, and `auto`), with an `oris.yaml.example` sample.
+- SRT and VTT `response_format` values for transcriptions, derived
+  from word/segment timings (with a streaming-session fallback; an
+  honest 400 when no timings exist anywhere).
+- SSE batch streaming for transcriptions (`stream=true` multipart
+  field): `transcript.text.delta` / `transcript.text.done` events,
+  driven by a real streaming session where the engine has one.
+- OpenAI-style voice aliases (`alloy`, `echo`, `fable`, `onyx`,
+  `nova`, `shimmer`, `af_alloy`) accepted by both engines' speech
+  route, mapped to each engine's canonical voices.
+- `--threads` values are clamped to the usable CPU count with a
+  warning, in both `oris serve` and `oris bench`.
+- `--stt-model` / `--tts-model` validate registry model names for
+  the selected engine at startup, with errors naming the valid
+  choice for that engine.
+- Richer `GET /v1/capabilities` manifest: per-model entries,
+  models-by-capability/engine groupings, formats, limits, and
+  streaming availability.
+- Opt-in per-request latency logging for `oris serve`
+  (`ORIS_LOG_REQUESTS`); health probes are excluded by default and
+  query strings are never logged.
+- Sherpa model resolution from Hugging Face hub cache snapshots
+  (`models--*/snapshots/*/` under the models directory) for STT, TTS,
+  and streaming models.
+- Lazy per-direction engine loading in `oris serve`: a missing STT
+  or TTS model set degrades that direction to 501 (naming the
+  download command) while the other keeps serving; a missing nspeech
+  VAD pair disables only streaming. Capabilities report which
+  directions actually loaded.
+- Bind-first startup readiness: the listener binds before the engine
+  loads, so `/health` (and its `/healthz` alias) answers 200 during
+  load while `/health/ready` stays 503 until the engine is loaded and
+  warmed up.
 
 ### Fixed
 
