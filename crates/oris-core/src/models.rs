@@ -571,7 +571,7 @@ pub fn required_free_bytes(info: &ModelInfo) -> u64 {
         info.bytes
     };
     // ceil(peak * 5 / 4) in u128 so the multiplication cannot overflow.
-    let needed = (peak as u128 * 5 + 3) / 4;
+    let needed = (peak as u128 * 5).div_ceil(4);
     u64::try_from(needed).unwrap_or(u64::MAX)
 }
 
@@ -1252,7 +1252,8 @@ mod tests {
         // reaching the network would fail differently and slower).
         let info = synthetic_tar_info();
         let dir = temp_dir("guard-refuse");
-        let err = download_inner(info, &dir, false, &mut |_, _| {}, &|_| Ok(3_749)).unwrap_err();
+        let err =
+            download_inner(&info, &dir, false, &mut |_, _| {}, &|_| Ok(3_749)).unwrap_err();
         let msg = err.to_string();
         match err {
             ModelError::InsufficientSpace {
