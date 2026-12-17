@@ -96,13 +96,17 @@ mod tests {
 
     #[test]
     fn serve_port_zero_is_rejected_at_parse() {
-        let err = Cli::try_parse_from(["oris", "serve", "--port", "0"]).unwrap_err();
+        let err = Cli::try_parse_from(["oris", "serve", "--port", "0"])
+            .err()
+            .expect("port 0 must be rejected");
         assert_eq!(err.exit_code(), 2, "{err}");
     }
 
     #[test]
     fn bench_server_port_zero_is_rejected_at_parse() {
-        let err = Cli::try_parse_from(["oris", "bench", "server", "--port", "0"]).unwrap_err();
+        let err = Cli::try_parse_from(["oris", "bench", "server", "--port", "0"])
+            .err()
+            .expect("port 0 must be rejected");
         assert_eq!(err.exit_code(), 2, "{err}");
     }
 
