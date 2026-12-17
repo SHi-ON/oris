@@ -110,7 +110,7 @@ impl Engine for SherpaEngine {
             Some(streaming) => Ok(Box::new(streaming.start_session(opts)?)),
             None => Err(EngineError::Unsupported(
                 "sherpa streaming STT model is not loaded \
-                 (sherpa-onnx-streaming-zipformer-en-2023-06-26); \
+                 (sherpa-streaming-zipformer-en-20M-2023-02-17); \
                  batch whisper STT remains available"
                     .into(),
             )),

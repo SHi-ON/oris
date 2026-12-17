@@ -14,14 +14,16 @@
 //! 2. `models_dir/sherpa-onnx-streaming-zipformer-en-2023-06-26/`
 //!    (extracted tarball name);
 //! 3. `models_dir/sherpa-streaming-zipformer-en-2023-06-26/`
-//!    (a future registry name, mirroring the whisper layout fallbacks).
+//!    (registry-style name, mirroring the whisper layout fallbacks);
+//! 4. `models_dir/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/`
+//!    (extracted tarball name of the registered 20M model);
+//! 5. `models_dir/sherpa-streaming-zipformer-en-20M-2023-02-17/`
+//!    (its registry name).
 //!
-//! Required files (int8 encoder/joiner preferred, float accepted):
-//! `encoder-epoch-99-avg-1-chunk-16-left-128[.int8].onnx`,
-//! `decoder-epoch-99-avg-1-chunk-16-left-128.onnx`,
-//! `joiner-epoch-99-avg-1-chunk-16-left-128[.int8].onnx`, `tokens.txt`.
-//! No registry entry exists yet: the candidate tarball is 310 MB and
-//! its hashes are unmeasured, so the S6 model gate owns registration.
+//! Required files, tried in order per component: the chunk-16-left-128
+//! int8 name first (preserving the 2023-06-26 exact-match priority),
+//! then chunk float, then the short `epoch-99-avg-1` int8 and float
+//! names used by the 20M tarball. Plus `tokens.txt`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,15 +34,30 @@ use sherpa_onnx::{
     OnlineTransducerModelConfig,
 };
 
-const ENCODER_INT8: &str = "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
-const ENCODER_FLOAT: &str = "encoder-epoch-99-avg-1-chunk-16-left-128.onnx";
-const DECODER: &str = "decoder-epoch-99-avg-1-chunk-16-left-128.onnx";
-const JOINER_INT8: &str = "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx";
-const JOINER_FLOAT: &str = "joiner-epoch-99-avg-1-chunk-16-left-128.onnx";
+const ENCODER_CANDIDATES: [&str; 4] = [
+    "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+    "encoder-epoch-99-avg-1-chunk-16-left-128.onnx",
+    "encoder-epoch-99-avg-1.int8.onnx",
+    "encoder-epoch-99-avg-1.onnx",
+];
+const DECODER_CANDIDATES: [&str; 4] = [
+    "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+    "decoder-epoch-99-avg-1-chunk-16-left-128.onnx",
+    "decoder-epoch-99-avg-1.int8.onnx",
+    "decoder-epoch-99-avg-1.onnx",
+];
+const JOINER_CANDIDATES: [&str; 4] = [
+    "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+    "joiner-epoch-99-avg-1-chunk-16-left-128.onnx",
+    "joiner-epoch-99-avg-1.int8.onnx",
+    "joiner-epoch-99-avg-1.onnx",
+];
 const TOKENS: &str = "tokens.txt";
-const SUBDIRS: [&str; 2] = [
+const SUBDIRS: [&str; 4] = [
     "sherpa-onnx-streaming-zipformer-en-2023-06-26",
     "sherpa-streaming-zipformer-en-2023-06-26",
+    "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17",
+    "sherpa-streaming-zipformer-en-20M-2023-02-17",
 ];
 
 const RULE1_MIN_TRAILING_SILENCE: f32 = 2.4;
@@ -72,20 +89,23 @@ fn candidate_dirs(models_dir: &Path) -> Vec<PathBuf> {
     candidates
 }
 
-fn pick(dir: &Path, preferred: &str, fallback: &str) -> Option<PathBuf> {
-    let preferred_path = dir.join(preferred);
-    if preferred_path.is_file() {
-        return Some(preferred_path);
-    }
-    let fallback_path = dir.join(fallback);
-    fallback_path.is_file().then_some(fallback_path)
+fn select_candidate<'a>(
+    candidates: &'a [&'static str],
+    mut exists: impl FnMut(&str) -> bool,
+) -> Option<&'a str> {
+    candidates.iter().copied().find(|name| exists(name))
+}
+
+fn pick(dir: &Path, candidates: &[&'static str]) -> Option<PathBuf> {
+    let name = select_candidate(candidates, |name| dir.join(name).is_file())?;
+    Some(dir.join(name))
 }
 
 fn resolve_in(dir: &Path) -> Option<ModelPaths> {
     Some(ModelPaths {
-        encoder: pick(dir, ENCODER_INT8, ENCODER_FLOAT)?,
-        decoder: dir.join(DECODER).is_file().then(|| dir.join(DECODER))?,
-        joiner: pick(dir, JOINER_INT8, JOINER_FLOAT)?,
+        encoder: pick(dir, &ENCODER_CANDIDATES)?,
+        decoder: pick(dir, &DECODER_CANDIDATES)?,
+        joiner: pick(dir, &JOINER_CANDIDATES)?,
         tokens: dir.join(TOKENS).is_file().then(|| dir.join(TOKENS))?,
     })
 }
@@ -100,16 +120,16 @@ fn resolve(models_dir: &Path) -> Result<ModelPaths, EngineError> {
     discover(models_dir).ok_or_else(|| {
         let candidates = candidate_dirs(models_dir);
         EngineError::Model(format!(
-            "streaming Zipformer model not found under {} (looked in: {}; expected {}, {}, {}, {}) \u{2014} the sherpa-onnx-streaming-zipformer-en-2023-06-26 tarball is not registered yet (S6 model gate)",
+            "streaming Zipformer model not found under {} (looked in: {}; expected {}, {}, {}, {}) \u{2014} run `oris models download sherpa-streaming-zipformer-en-20M-2023-02-17`",
             models_dir.display(),
             candidates
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", "),
-            ENCODER_INT8,
-            DECODER,
-            JOINER_INT8,
+            ENCODER_CANDIDATES[0],
+            DECODER_CANDIDATES[0],
+            JOINER_CANDIDATES[0],
             TOKENS,
         ))
     })
@@ -329,11 +349,25 @@ mod tests {
     fn fake_paths() -> ModelPaths {
         let dir = Path::new("/models/streaming");
         ModelPaths {
-            encoder: dir.join(ENCODER_INT8),
-            decoder: dir.join(DECODER),
-            joiner: dir.join(JOINER_INT8),
+            encoder: dir.join(ENCODER_CANDIDATES[0]),
+            decoder: dir.join(DECODER_CANDIDATES[0]),
+            joiner: dir.join(JOINER_CANDIDATES[0]),
             tokens: dir.join(TOKENS),
         }
+    }
+
+    fn temp_model_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oris-sherpa-streaming-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), b"").unwrap();
     }
 
     #[test]
@@ -369,7 +403,11 @@ mod tests {
         let msg = err.to_string();
         assert!(matches!(err, EngineError::Model(_)), "{msg}");
         assert!(msg.contains("/nonexistent/oris-test-models"), "{msg}");
-        assert!(msg.contains(ENCODER_INT8), "{msg}");
+        assert!(msg.contains(ENCODER_CANDIDATES[0]), "{msg}");
+        assert!(
+            msg.contains("oris models download sherpa-streaming-zipformer-en-20M-2023-02-17"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -388,11 +426,102 @@ mod tests {
         assert!(loaded.is_none());
     }
 
-    /// Plumbing smoke against a real downloaded model (S6 gate owns
-    /// downloading and registering it). Run explicitly with
-    /// `ORIS_TEST_STREAMING_MODEL_DIR` pointing at the extracted
-    /// tarball directory; pushes one second of silence, which must
-    /// not panic and must produce no final text.
+    #[test]
+    fn candidate_selection_prefers_chunk_names_then_short_names() {
+        use std::collections::HashSet;
+        for candidates in [
+            &ENCODER_CANDIDATES[..],
+            &DECODER_CANDIDATES[..],
+            &JOINER_CANDIDATES[..],
+        ] {
+            let all: HashSet<&str> = candidates.iter().copied().collect();
+            assert_eq!(
+                select_candidate(candidates, |name| all.contains(name)),
+                Some(candidates[0]),
+                "all present: {candidates:?}"
+            );
+            for absent in 0..candidates.len() {
+                let present: HashSet<&str> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|name| candidates[absent] != *name)
+                    .collect();
+                let expected = candidates
+                    .iter()
+                    .copied()
+                    .find(|name| present.contains(name));
+                assert_eq!(
+                    select_candidate(candidates, |name| present.contains(name)),
+                    expected,
+                    "absent index {absent}: {candidates:?}"
+                );
+            }
+            assert_eq!(
+                select_candidate(candidates, |_| false),
+                None,
+                "none present: {candidates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_dirs_keep_2023_first_and_include_20m() {
+        let root = Path::new("/models");
+        assert_eq!(
+            candidate_dirs(root),
+            vec![
+                root.to_path_buf(),
+                root.join("sherpa-onnx-streaming-zipformer-en-2023-06-26"),
+                root.join("sherpa-streaming-zipformer-en-2023-06-26"),
+                root.join("sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"),
+                root.join("sherpa-streaming-zipformer-en-20M-2023-02-17"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_in_picks_20m_short_int8_names() {
+        let dir = temp_model_dir("short-int8");
+        for candidates in [
+            &ENCODER_CANDIDATES[..],
+            &DECODER_CANDIDATES[..],
+            &JOINER_CANDIDATES[..],
+        ] {
+            touch(&dir, candidates[2]);
+            touch(&dir, candidates[3]);
+        }
+        touch(&dir, TOKENS);
+        let paths = resolve_in(&dir).expect("20M short int8 layout must resolve");
+        assert_eq!(paths.encoder, dir.join(ENCODER_CANDIDATES[2]));
+        assert_eq!(paths.decoder, dir.join(DECODER_CANDIDATES[2]));
+        assert_eq!(paths.joiner, dir.join(JOINER_CANDIDATES[2]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_in_chunk_float_beats_short_int8() {
+        let dir = temp_model_dir("chunk-float");
+        for candidates in [
+            &ENCODER_CANDIDATES[..],
+            &DECODER_CANDIDATES[..],
+            &JOINER_CANDIDATES[..],
+        ] {
+            touch(&dir, candidates[1]);
+            touch(&dir, candidates[2]);
+        }
+        touch(&dir, TOKENS);
+        let paths = resolve_in(&dir).expect("chunk float layout must resolve");
+        assert_eq!(paths.encoder, dir.join(ENCODER_CANDIDATES[1]));
+        assert_eq!(paths.decoder, dir.join(DECODER_CANDIDATES[1]));
+        assert_eq!(paths.joiner, dir.join(JOINER_CANDIDATES[1]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Plumbing smoke against a real downloaded model. Run explicitly
+    /// with `ORIS_TEST_STREAMING_MODEL_DIR` pointing at the extracted
+    /// 20M tarball directory (`sherpa-streaming-zipformer-en-20M-2023-02-17`);
+    /// pushes one second of silence, which must not panic and must
+    /// produce no final text.
     #[test]
     #[ignore = "needs streaming Zipformer model dir; set ORIS_TEST_STREAMING_MODEL_DIR"]
     fn streaming_session_silence_smoke() {
