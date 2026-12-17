@@ -2091,6 +2091,7 @@ dependencies = [
 name = "oris-nspeech"
 version = "0.1.0"
 dependencies = [
+ "candle-core",
  "hound",
  "oris-core",
  "rayon",

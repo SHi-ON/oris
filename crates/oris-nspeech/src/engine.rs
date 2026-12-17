@@ -180,6 +180,19 @@ pub struct NspeechEngine {
     phonemizer: Phonemizer,
     #[cfg(feature = "nspeech")]
     voice_path: PathBuf,
+    #[cfg(feature = "nspeech")]
+    assets_dir: PathBuf,
+}
+
+#[cfg(feature = "nspeech")]
+impl NspeechEngine {
+    pub(crate) fn moonshine(&self) -> &MoonshineModel {
+        &self.moonshine
+    }
+
+    pub(crate) fn assets_dir(&self) -> &Path {
+        &self.assets_dir
+    }
 }
 
 impl NspeechEngine {
@@ -233,6 +246,7 @@ impl NspeechEngine {
                 kokoro,
                 phonemizer,
                 voice_path: assets.join("kokoro-af_heart.safetensors"),
+                assets_dir: assets,
             })
         }
     }

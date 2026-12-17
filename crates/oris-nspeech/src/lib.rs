@@ -7,8 +7,10 @@
 //! with a rebuild hint, so default-feature builds stay green.
 
 pub mod engine;
+pub mod stream;
 
 pub use engine::NspeechEngine;
+pub use stream::{StreamConfig, StreamEvent, StreamSession};
 
 /// Name of the engine this adapter provides.
 pub const ENGINE: &str = "nspeech";

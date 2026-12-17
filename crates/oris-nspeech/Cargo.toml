@@ -14,11 +14,16 @@ categories = ["multimedia::audio"]
 publish = false
 
 [features]
-nspeech = ["dep:speech", "dep:rayon"]
+nspeech = ["dep:speech", "dep:rayon", "dep:candle-core"]
 
 [dependencies]
 oris-core.workspace = true
 rayon = { version = "1", optional = true }
+# Direct dep only to name `candle_core::Device` in `stream` (the
+# `speech` crate does not re-export it). Same git spec upstream
+# uses, so this unifies with the version already resolved via
+# `speech` in Cargo.lock; it adds no new code.
+candle-core = { git = "https://github.com/jacobgorm/candle", branch = "windows", optional = true }
 speech = { git = "https://github.com/dropbox/nspeech", rev = "ffce1c15389e25df6de0bba7417643271979b8bd", package = "speech", optional = true }
 
 [dev-dependencies]
