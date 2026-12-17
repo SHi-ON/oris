@@ -195,12 +195,12 @@ pub static REGISTRY: &[ModelInfo] = &[
         name: "nspeech-moonshine",
         kind: ModelKind::Stt,
         url: "https://github.com/SHi-ON/oris/releases/download/assets-v1/moonshine_q8_0.gguf",
-        sha256: "2d7820925aab984e31a98dc6cf3225dcc03b660efa2859795978bfc4cc2b2c11",
+        sha256: "102ac0bac9d065af8e74685cf6d210437cbfccccf3e46cfa9162dc0bf748f215",
         bytes: 283_274_336,
         files: &[ModelFile {
             path: "nspeech/moonshine_q8_0.gguf",
             bytes: 283_274_336,
-            sha256: "2d7820925aab984e31a98dc6cf3225dcc03b660efa2859795978bfc4cc2b2c11",
+            sha256: "102ac0bac9d065af8e74685cf6d210437cbfccccf3e46cfa9162dc0bf748f215",
         }],
     },
     ModelInfo {
@@ -231,12 +231,12 @@ pub static REGISTRY: &[ModelInfo] = &[
         name: "nspeech-kokoro",
         kind: ModelKind::Tts,
         url: "https://github.com/SHi-ON/oris/releases/download/assets-v1/kokoro_q8_0.gguf",
-        sha256: "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853",
+        sha256: "5e62d1fafd8e939aa37ac47bef385eac069e8a88a4cb21f914a2d57aeee1c758",
         bytes: 140_370_720,
         files: &[ModelFile {
             path: "nspeech/kokoro_q8_0.gguf",
             bytes: 140_370_720,
-            sha256: "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853",
+            sha256: "5e62d1fafd8e939aa37ac47bef385eac069e8a88a4cb21f914a2d57aeee1c758",
         }],
     },
     ModelInfo {
@@ -294,12 +294,12 @@ pub static REGISTRY: &[ModelInfo] = &[
         name: "nspeech-silero-vad",
         kind: ModelKind::Vad,
         url: "https://github.com/SHi-ON/oris/releases/download/assets-v1/vad16_q8_0.gguf",
-        sha256: "b6e42e449ae92261f953ca6aa922d19decd06922a5ff98d9ea98b1300de4a289",
+        sha256: "29e936af81ec00ef701aa225b484ae94b882061c4c76d80be94d479b8b13de73",
         bytes: 673_856,
         files: &[ModelFile {
             path: "nspeech/vad16_q8_0.gguf",
             bytes: 673_856,
-            sha256: "b6e42e449ae92261f953ca6aa922d19decd06922a5ff98d9ea98b1300de4a289",
+            sha256: "29e936af81ec00ef701aa225b484ae94b882061c4c76d80be94d479b8b13de73",
         }],
     },
     ModelInfo {
