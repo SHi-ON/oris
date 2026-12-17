@@ -1,6 +1,6 @@
 # oris-sherpa
 
-On-device CPU speech-to-text and text-to-speech engine adapter for Oris, providing combined and one-sided engines.
+Speech-to-text and text-to-speech engine adapter for Oris, with combined and one-sided engines.
 
 Part of Oris. Full documentation and usage: <https://github.com/SHi-ON/oris>.
 

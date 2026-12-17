@@ -3,11 +3,16 @@ name = "oris"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "On-device CPU speech-to-text and text-to-speech HTTP server with model management and built-in benchmarks"
+description = "On-device CPU speech-to-text and text-to-speech HTTP server with model management"
 repository.workspace = true
 documentation = "https://docs.rs/oris"
 keywords = ["speech-to-text", "text-to-speech", "audio", "speech"]
 categories = ["multimedia::audio", "command-line-utilities"]
+# Not published to crates.io: this is the application binary, distributed via
+# GitHub releases, and its optional `nspeech` feature depends on oris-nspeech,
+# which is not publishable while its `speech` dependency is git-only. The
+# crates.io-published crates are the libraries oris-core and oris-sherpa.
+publish = false
 
 [[bin]]
 name = "oris"
