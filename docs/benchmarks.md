@@ -1,8 +1,12 @@
 # Benchmarks
 
-This page summarizes the canonical benchmark runs committed as JSON under
-[`benches/results/`](../benches/results/). Every number below is taken from
-those files. Each table links to the JSON file it was computed from.
+This page summarizes the canonical benchmark runs. The engine-mode runs
+are committed as JSON files under [`benches/results/`](../benches/results/),
+and every engine-mode number below is taken from those files. The
+server-mode tables summarize additional runs whose raw JSON files are not
+published in this repository (except the sherpa long-fixture server file
+linked in that section), because the server runs were measured under the
+shared-host conditions described below.
 
 RTF (real-time factor) is processing time divided by audio duration. Lower
 is better. An RTF below 1.0 means the work runs faster than realtime. For
@@ -117,10 +121,14 @@ Best configurations in this table:
   fixture, so its best measured configuration here is 6 threads. This
   run did not measure higher thread counts, so no claim is made above
   the cap.
-- Short texts have worse RTF than longer texts on both backends because
-  fixed per-request overhead is spread over very little output audio.
-  For example, the `short` fixture is 12 characters and the `long`
-  fixture is 354 characters.
+- The `short` fixture (12 characters) sits at opposite ends of the RTF
+  range on the two backends. On sherpa it has the worst (highest) RTF of
+  any fixture at every thread count (best case 1.7699 at 4 threads),
+  consistent with fixed per-request overhead spread over very little
+  output audio. On nspeech it has the lowest RTF of any fixture (best
+  case 0.8209 at 6 threads), while the `long` fixture (354 characters)
+  has the highest (1.2774 at 6 threads), so the fixed-overhead pattern
+  does not describe the nspeech numbers.
 - On the `voxline` fixture (44 characters), best-case RTF p50 is 1.2466
   for sherpa at 4 threads and 0.8907 for nspeech at 6 threads. Mean
   latency for that fixture is 3559.8 ms (sherpa, 4 threads) and
@@ -205,7 +213,8 @@ time. Two examples from the window cells:
 
 Concurrency buys throughput, not latency. If single-request latency
 matters more than aggregate throughput, run at concurrency 1. The full
-per-fixture window cells are in the JSON files.
+per-fixture window cells are in the server-mode result files (only the
+sherpa long-fixture file is published in this repository).
 
 ## Memory and cold start
 
@@ -233,20 +242,26 @@ README). Then, from the repository root:
 ```sh
 cargo build --release
 ./target/release/oris bench engine --engine sherpa --threads 1,2,4,6 --out bench-engine-sherpa.json
-./target/release/oris bench engine --engine nspeech --threads 4 --out bench-engine-nspeech.json
 ./target/release/oris bench server --engine sherpa --out bench-server-sherpa.json
+cargo build --release --features nspeech
+./target/release/oris bench engine --engine nspeech --threads 4 --out bench-engine-nspeech.json
 ./target/release/oris bench server --engine nspeech --out bench-server-nspeech.json
 ```
 
 Notes:
 
-- The nspeech engine must be built with `--features nspeech` (see the
-  README). With that feature, use one thread count per invocation for
-  engine benchmarks, because its thread pool is built once per process
-  at the first load.
-- The long TTS fixture is measured by selecting it from
-  `benches/fixtures/tts.json` with 5 measured repetitions, as in the
-  long JSON files linked above.
+- The nspeech runs need a binary built with `--features nspeech` (see
+  the README; the second build above). For nspeech engine benchmarks,
+  run one process per `--threads` value: its rayon thread pool is
+  built once per process at the first load, so a second thread count
+  in the same process is rejected. Repeat the nspeech engine command
+  once per thread count (4 in the example) in separate invocations.
+- The long TTS fixture is not selected by a CLI flag. To measure it on
+  its own, create a fixtures directory whose `tts.json` contains only
+  the `long` entry and pass it with `--fixtures-dir <dir>` together
+  with `--reps 5`, as in the long JSON files linked above. The bench
+  reads `<fixtures-dir>/tts.json`, so the subset directory is what
+  selects the fixture.
 - Your numbers will differ on different hardware and under different
   host load. Compare the `host_polluted` flags and load averages in
   your output before comparing latencies.

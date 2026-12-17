@@ -47,8 +47,8 @@ curl -X POST http://127.0.0.1:18080/v1/audio/speech \
 The speech request accepts an optional `voice` (see the voices list)
 and `response_format` of `wav` or `pcm`. The transcription endpoint
 expects a 16 kHz mono WAV upload in the `file` field and returns JSON
-with a `text` field. `GET /v1/capabilities` reports the engine, models,
-voices, and sample rates of the running server.
+with a `text` field. `GET /v1/capabilities` reports the engine, voices,
+and sample rates of the running server.
 
 Run the built-in benchmarks (see [Benchmarks](#benchmarks)):
 
@@ -87,15 +87,16 @@ apply to these numbers.
 
 Select the inference engine with `--engine sherpa|nspeech` on
 `oris serve` and `oris bench`. The default is `sherpa`. `--threads N`
-sets the engine thread count (default 4, always an explicit positive
-value).
+sets the engine thread count (default 4 for `oris serve` and
+`oris bench server`, always an explicit positive value;
+`oris bench engine` sweeps 1, 2, 4, 6, and 12 threads by default).
 
 - `sherpa` is included in the default build (`cargo build --release`).
 - `nspeech` is optional and requires a build with its Cargo feature:
-  `cargo build --release --features nspeech`. A server built without
-  the feature answers 501 for `--engine nspeech` with a rebuild hint.
-  For engine benchmarks with `nspeech`, use one thread count per
-  invocation.
+  `cargo build --release --features nspeech`. Without the feature,
+  `oris serve --engine nspeech` exits before listening with an error
+  carrying a (501) hint to rebuild with `--features nspeech`. For
+  engine benchmarks with `nspeech`, run one process per thread count.
 
 The `nspeech` model files are quantized GGUF assets distributed
 through this repository's release assets. The model registry URLs
