@@ -115,10 +115,10 @@ fn stream_session_matches_batch_on_jfk() {
         let mut finals: Vec<String> = Vec::new();
         let mut partials = 0usize;
         let mut fed = 0usize;
-        let mut print_event = |ev: &StreamEvent,
-                               fed: usize,
-                               finals: &mut Vec<String>,
-                               partials: &mut usize| {
+        let print_event = |ev: &StreamEvent,
+                           fed: usize,
+                           finals: &mut Vec<String>,
+                           partials: &mut usize| {
             match ev {
                 StreamEvent::Partial {
                     text,
