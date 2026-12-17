@@ -112,6 +112,22 @@ mod tests {
     }
 
     #[test]
+    fn serve_auto_defaults_off_and_parses() {
+        let cli = Cli::try_parse_from(["oris", "serve"]).unwrap();
+        let Some(super::Command::Serve(args)) = cli.command else {
+            panic!("expected serve command");
+        };
+        assert!(args.auto.is_none() && !args.offline, "auto/offline default off");
+
+        let cli = Cli::try_parse_from(["oris", "serve", "--auto"]).unwrap();
+        let Some(super::Command::Serve(args)) = cli.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(args.auto, Some(true));
+        assert!(!args.offline);
+    }
+
+    #[test]
     fn serve_port_in_range_parses() {
         assert!(Cli::try_parse_from(["oris", "serve", "--port", "18080"]).is_ok());
         assert!(Cli::try_parse_from(["oris", "serve", "--port", "65535"]).is_ok());

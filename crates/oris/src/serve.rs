@@ -6,7 +6,7 @@
 //! HTTP layer, and rejects anything else with 400 naming the actual
 //! rate/channels.
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -124,6 +124,9 @@ pub struct ServeArgs {
     /// the session flushes and closes normally.
     #[arg(long, default_value_t = DEFAULT_STREAM_MAX_SECONDS)]
     pub stream_max_seconds: u64,
+    /// Never access the network; model downloads are disabled.
+    #[arg(long)]
+    pub offline: bool,
 }
 
 /// Shared state for every handler.
@@ -1384,6 +1387,109 @@ fn load_engine(
     }
 }
 
+/// Registry models the sherpa engine needs to load: whisper STT, Kokoro
+/// TTS, and the lexicon Kokoro requires alongside it. The streaming
+/// Zipformer and silero VAD entries are optional and stay out.
+const SHERPA_REQUIRED_MODELS: [&str; 3] = [
+    "sherpa-whisper-tiny-en",
+    "sherpa-kokoro-int8-en",
+    "sherpa-lexicon-en-us",
+];
+
+fn validate_auto_offline(auto: bool, offline: bool) -> Result<(), String> {
+    if auto && offline {
+        return Err("--auto and --offline conflict: --auto downloads missing \
+                    models, which requires network access; drop one of the flags"
+            .to_string());
+    }
+    Ok(())
+}
+
+/// Registry models `engine` needs before it can load. For nspeech these
+/// are every `nspeech-*` entry: the moonshine set, the kokoro set, the
+/// phonemizer dictionaries, and the silero VAD pair, matching the files
+/// the nspeech loader requires under `nspeech/`.
+fn required_models(engine: EngineArg) -> Vec<&'static models::ModelInfo> {
+    match engine {
+        EngineArg::Sherpa => SHERPA_REQUIRED_MODELS
+            .iter()
+            .filter_map(|name| models::find(name))
+            .collect(),
+        EngineArg::Nspeech => models::REGISTRY
+            .iter()
+            .filter(|m| m.name.starts_with("nspeech-"))
+            .collect(),
+    }
+}
+
+fn missing_required_models(
+    engine: EngineArg,
+    models_dir: &std::path::Path,
+) -> Vec<&'static models::ModelInfo> {
+    required_models(engine)
+        .into_iter()
+        .filter(|info| !info.is_downloaded(models_dir))
+        .collect()
+}
+
+/// Download one model with progress on stderr, mirroring
+/// `oris models download`: percent updates in place while bytes arrive,
+/// then a completion line. Errors keep the `oris_core::models::download`
+/// wording, including the 404 assets-v1 hint.
+fn download_model_with_progress(
+    info: &models::ModelInfo,
+    models_dir: &std::path::Path,
+    offline: bool,
+) -> Result<(), String> {
+    let mut last_pct: Option<u64> = None;
+    let mut progress = |downloaded: u64, total: u64| {
+        let pct = downloaded
+            .checked_mul(100)
+            .and_then(|n| n.checked_div(total))
+            .unwrap_or(0);
+        if last_pct != Some(pct) {
+            last_pct = Some(pct);
+            eprint!("\r{}: {downloaded}/{total} bytes ({pct}%)", info.name);
+            let _ = std::io::stderr().flush();
+        }
+    };
+    models::download(info, models_dir, offline, &mut progress).map_err(|e| e.to_string())?;
+    if last_pct.is_some() {
+        eprintln!();
+    }
+    eprintln!("{}: downloaded ({} bytes)", info.name, info.bytes);
+    Ok(())
+}
+
+/// Download every required model for `engine` that `is_downloaded`
+/// reports missing, in registry order, returning the models fetched.
+/// Offline downloads nothing. The download step is injected so tests
+/// can stub it; production passes [`download_model_with_progress`].
+fn auto_bootstrap<F>(
+    engine: EngineArg,
+    models_dir: &std::path::Path,
+    offline: bool,
+    mut download: F,
+) -> Result<Vec<&'static models::ModelInfo>, String>
+where
+    F: FnMut(&models::ModelInfo, &std::path::Path, bool) -> Result<(), String>,
+{
+    if offline {
+        return Ok(Vec::new());
+    }
+    let missing = missing_required_models(engine, models_dir);
+    for info in &missing {
+        eprintln!(
+            "oris serve: --auto: downloading missing model `{}` ({} bytes) into {}",
+            info.name,
+            info.bytes,
+            models_dir.display()
+        );
+        download(info, models_dir, offline)?;
+    }
+    Ok(missing)
+}
+
 /// Load the chosen engine (on a blocking task), bind, and serve
 /// until a shutdown signal (graceful shutdown). The engine loads
 /// before binding and the ready flag is set only after a successful
@@ -1433,12 +1539,7 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
              (`cargo build --release --features nspeech`)"
             .to_string());
     }
-    if resolved.auto {
-        eprintln!(
-            "oris serve: WARNING: `auto` (auto-download models) is not \
-             available in this build; ignoring it"
-        );
-    }
+    validate_auto_offline(resolved.auto, args.offline)?;
 
     if !is_loopback_host(&resolved.host) {
         eprintln!(
@@ -1457,6 +1558,21 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     let engine_kind = resolved.engine;
     let thread_count = resolved.threads;
     let models_dir_path = models_dir.clone();
+    if resolved.auto {
+        let auto_dir = models_dir.clone();
+        let auto_engine = resolved.engine;
+        let auto_offline = args.offline;
+        tokio::task::spawn_blocking(move || {
+            auto_bootstrap(
+                auto_engine,
+                &auto_dir,
+                auto_offline,
+                download_model_with_progress,
+            )
+        })
+        .await
+        .map_err(|e| format!("auto-bootstrap task failed: {e}"))??;
+    }
     let engine =
         tokio::task::spawn_blocking(move || load_engine(engine_kind, thread_count, &models_dir))
             .await
@@ -1699,6 +1815,148 @@ mod tests {
 
     fn stub_state() -> AppState {
         AppState::new(Arc::new(StubEngine), Arc::new(AtomicBool::new(true)))
+    }
+
+    struct AutoTempDir(PathBuf);
+
+    impl AutoTempDir {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("oris-auto-test-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            AutoTempDir(dir)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for AutoTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fake_downloaded(dir: &std::path::Path, info: &models::ModelInfo) {
+        for file in info.files {
+            let path = dir.join(file.path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(file.bytes)
+                .unwrap();
+        }
+    }
+
+    fn required_names(engine: EngineArg) -> Vec<&'static str> {
+        required_models(engine).iter().map(|m| m.name).collect()
+    }
+
+    #[test]
+    fn sherpa_required_models_are_whisper_kokoro_and_lexicon() {
+        assert_eq!(
+            required_names(EngineArg::Sherpa),
+            [
+                "sherpa-whisper-tiny-en",
+                "sherpa-kokoro-int8-en",
+                "sherpa-lexicon-en-us",
+            ]
+        );
+    }
+
+    #[test]
+    fn nspeech_required_models_are_the_full_nspeech_set() {
+        assert_eq!(
+            required_names(EngineArg::Nspeech),
+            [
+                "nspeech-moonshine",
+                "nspeech-moonshine-config",
+                "nspeech-moonshine-tokenizer",
+                "nspeech-kokoro",
+                "nspeech-kokoro-config",
+                "nspeech-kokoro-voice-af-heart",
+                "nspeech-us-gold",
+                "nspeech-us-silver",
+                "nspeech-silero-vad",
+                "nspeech-silero-vad-config",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_required_models_skips_downloaded_ones() {
+        let dir = AutoTempDir::new("missing");
+        assert_eq!(
+            missing_required_models(EngineArg::Sherpa, dir.path()).len(),
+            3,
+            "empty dir: every sherpa requirement is missing"
+        );
+        let lexicon = models::find("sherpa-lexicon-en-us").unwrap();
+        fake_downloaded(dir.path(), lexicon);
+        let missing: Vec<&str> = missing_required_models(EngineArg::Sherpa, dir.path())
+            .iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(missing, ["sherpa-whisper-tiny-en", "sherpa-kokoro-int8-en"]);
+    }
+
+    #[test]
+    fn auto_and_offline_together_are_a_conflict() {
+        let err = validate_auto_offline(true, true).expect_err("conflict");
+        assert!(err.contains("--auto"), "{err}");
+        assert!(err.contains("--offline"), "{err}");
+        assert!(err.contains("conflict"), "{err}");
+        assert!(validate_auto_offline(true, false).is_ok());
+        assert!(validate_auto_offline(false, true).is_ok());
+        assert!(validate_auto_offline(false, false).is_ok());
+    }
+
+    #[test]
+    fn auto_bootstrap_downloads_only_missing_models() {
+        let dir = AutoTempDir::new("bootstrap");
+        let lexicon = models::find("sherpa-lexicon-en-us").unwrap();
+        fake_downloaded(dir.path(), lexicon);
+        let mut calls: Vec<(String, bool)> = Vec::new();
+        let fetched = auto_bootstrap(EngineArg::Sherpa, dir.path(), false, |info, _, offline| {
+            calls.push((info.name.to_string(), offline));
+            Ok(())
+        })
+        .expect("bootstrap ok");
+        assert_eq!(
+            calls,
+            [
+                ("sherpa-whisper-tiny-en".to_string(), false),
+                ("sherpa-kokoro-int8-en".to_string(), false),
+            ],
+            "only the missing models are fetched, online"
+        );
+        let fetched_names: Vec<&str> = fetched.iter().map(|m| m.name).collect();
+        assert_eq!(
+            fetched_names,
+            ["sherpa-whisper-tiny-en", "sherpa-kokoro-int8-en"]
+        );
+    }
+
+    #[test]
+    fn auto_bootstrap_offline_downloads_nothing() {
+        let dir = AutoTempDir::new("offline");
+        let fetched = auto_bootstrap(EngineArg::Sherpa, dir.path(), true, |_, _, _| {
+            panic!("offline bootstrap must not download")
+        })
+        .expect("offline bootstrap ok");
+        assert!(fetched.is_empty());
+    }
+
+    #[test]
+    fn auto_bootstrap_propagates_download_errors() {
+        let dir = AutoTempDir::new("error");
+        let err = auto_bootstrap(EngineArg::Sherpa, dir.path(), false, |info, _, _| {
+            Err(format!("download of {} failed: 404", info.name))
+        })
+        .expect_err("download failure must surface");
+        assert!(err.contains("sherpa-whisper-tiny-en"), "{err}");
+        assert!(err.contains("404"), "{err}");
     }
 
     /// Drive `req` through the router; returns (status, headers, body).
@@ -2058,6 +2316,7 @@ mod tests {
             tts_model: None,
             max_stream_sessions: DEFAULT_MAX_STREAM_SESSIONS,
             stream_max_seconds: DEFAULT_STREAM_MAX_SECONDS,
+            offline: false,
         }
     }
 

@@ -112,6 +112,13 @@ sets the engine thread count (default 4 for `oris serve` and
   carrying a (501) hint to rebuild with `--features nspeech`. For
   engine benchmarks with `nspeech`, run one process per thread count.
 
+`oris serve --auto` downloads any missing registry models for the
+selected engine (with progress on stderr) before loading it, so a
+fresh models directory needs no separate `oris models download` step.
+It is off by default, and `--auto` together with `--offline` is a
+startup error naming the conflict. `--offline` on `oris serve` never
+accesses the network.
+
 The `nspeech` model files are quantized GGUF assets distributed
 through this repository's release assets. The model registry URLs
 point at the `assets-v1` release. If those release assets are not
