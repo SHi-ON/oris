@@ -2698,3 +2698,733 @@
         {
           "i": 9,
           "valid": true,
+          "latency_ms": 1381.8893810000002,
+          "rtf": 0.8375087157575759,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 10,
+          "valid": true,
+          "latency_ms": 1377.383732,
+          "rtf": 0.8347780193939395,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 11,
+          "valid": true,
+          "latency_ms": 1482.43994,
+          "rtf": 0.8984484484848485,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 12,
+          "valid": true,
+          "latency_ms": 1354.4363429999999,
+          "rtf": 0.8208705109090909,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 13,
+          "valid": true,
+          "latency_ms": 1355.6288699999998,
+          "rtf": 0.8215932545454545,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 14,
+          "valid": true,
+          "latency_ms": 1366.3187599999999,
+          "rtf": 0.8280719757575757,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 15,
+          "valid": true,
+          "latency_ms": 1485.621499,
+          "rtf": 0.9003766660606062,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 16,
+          "valid": true,
+          "latency_ms": 1331.175544,
+          "rtf": 0.8067730569696969,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 17,
+          "valid": true,
+          "latency_ms": 1401.6246820000001,
+          "rtf": 0.8494695042424243,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 18,
+          "valid": true,
+          "latency_ms": 1338.0464860000002,
+          "rtf": 0.8109372642424243,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 19,
+          "valid": true,
+          "latency_ms": 1319.73969,
+          "rtf": 0.7998422363636364,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        },
+        {
+          "i": 20,
+          "valid": true,
+          "latency_ms": 1354.512135,
+          "rtf": 0.8209164454545455,
+          "output_duration_s": 1.65,
+          "wav_bytes": 79244
+        }
+      ]
+    },
+    {
+      "backend": "nspeech",
+      "model": {
+        "name": "nspeech-kokoro",
+        "sha256": "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853"
+      },
+      "kind": "tts",
+      "mode": "engine",
+      "fixture_id": "medium",
+      "threads": 6,
+      "concurrency": 1,
+      "streaming": false,
+      "cold_start_ms": 2620.4314019999997,
+      "idle_rss_mib": 1385.671875,
+      "peak_rss_mib": 1599.3046875,
+      "host": {
+        "loadavg_before": 4.3,
+        "loadavg_after": 5.62,
+        "host_polluted": false
+      },
+      "n_valid": 20,
+      "n_invalid": 0,
+      "latency_ms": {
+        "mean": 4262.962197350001,
+        "p50": 4222.318875,
+        "p95": 4388.189873,
+        "min": 4155.110967,
+        "max": 4414.819796
+      },
+      "engine_ms": null,
+      "http_overhead_ms": null,
+      "ttfa_ms": {
+        "mean": 4262.962197350001,
+        "p50": 4222.318875,
+        "p95": 4388.189873,
+        "min": 4155.110967,
+        "max": 4414.819796
+      },
+      "rtf": {
+        "p50": 0.9229112295081967,
+        "p95": 0.9591671853551912
+      },
+      "throughput": {
+        "audio_s_per_s": 1.0731974125512944,
+        "req_per_s": 0.23457866941011893,
+        "chars_per_s": 15.013034842247611,
+        "words_per_s": 3.049522702331546
+      },
+      "reps": [
+        {
+          "i": 1,
+          "valid": true,
+          "latency_ms": 4186.740595,
+          "rtf": 0.915134556284153,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 2,
+          "valid": true,
+          "latency_ms": 4184.017741,
+          "rtf": 0.9145393969398906,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 3,
+          "valid": true,
+          "latency_ms": 4360.765085,
+          "rtf": 0.9531726961748633,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 4,
+          "valid": true,
+          "latency_ms": 4197.112204999999,
+          "rtf": 0.9174015748633879,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 5,
+          "valid": true,
+          "latency_ms": 4191.781891,
+          "rtf": 0.9162364789071037,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 6,
+          "valid": true,
+          "latency_ms": 4388.189873,
+          "rtf": 0.9591671853551912,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 7,
+          "valid": true,
+          "latency_ms": 4218.912899,
+          "rtf": 0.9221667538797814,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 8,
+          "valid": true,
+          "latency_ms": 4414.819796,
+          "rtf": 0.9649879335519125,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 9,
+          "valid": true,
+          "latency_ms": 4218.3565229999995,
+          "rtf": 0.9220451416393441,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 10,
+          "valid": true,
+          "latency_ms": 4245.905654,
+          "rtf": 0.9280668096174864,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 11,
+          "valid": true,
+          "latency_ms": 4289.0060459999995,
+          "rtf": 0.9374876603278688,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 12,
+          "valid": true,
+          "latency_ms": 4155.110967,
+          "rtf": 0.9082209763934426,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 13,
+          "valid": true,
+          "latency_ms": 4265.334875,
+          "rtf": 0.9323136338797813,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 14,
+          "valid": true,
+          "latency_ms": 4303.466154,
+          "rtf": 0.940648339672131,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 15,
+          "valid": true,
+          "latency_ms": 4205.897447,
+          "rtf": 0.9193218463387978,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 16,
+          "valid": true,
+          "latency_ms": 4222.318875,
+          "rtf": 0.9229112295081967,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 17,
+          "valid": true,
+          "latency_ms": 4356.550724,
+          "rtf": 0.9522515243715847,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 18,
+          "valid": true,
+          "latency_ms": 4318.686334,
+          "rtf": 0.9439751549726775,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 19,
+          "valid": true,
+          "latency_ms": 4213.253865000001,
+          "rtf": 0.9209298065573771,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        },
+        {
+          "i": 20,
+          "valid": true,
+          "latency_ms": 4323.016398,
+          "rtf": 0.9449216170491803,
+          "output_duration_s": 4.575,
+          "wav_bytes": 219644
+        }
+      ]
+    },
+    {
+      "backend": "nspeech",
+      "model": {
+        "name": "nspeech-kokoro",
+        "sha256": "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853"
+      },
+      "kind": "tts",
+      "mode": "engine",
+      "fixture_id": "numbers",
+      "threads": 6,
+      "concurrency": 1,
+      "streaming": false,
+      "cold_start_ms": 2582.501069,
+      "idle_rss_mib": 1392.36328125,
+      "peak_rss_mib": 1856.3828125,
+      "host": {
+        "loadavg_before": 5.62,
+        "loadavg_after": 5.12,
+        "host_polluted": false
+      },
+      "n_valid": 20,
+      "n_invalid": 0,
+      "latency_ms": {
+        "mean": 9555.480777399998,
+        "p50": 9500.407969,
+        "p95": 9847.616403,
+        "min": 9323.346995,
+        "max": 10030.236769
+      },
+      "engine_ms": null,
+      "http_overhead_ms": null,
+      "ttfa_ms": {
+        "mean": 9555.480777399998,
+        "p50": 9500.407969,
+        "p95": 9847.616403,
+        "min": 9323.346995,
+        "max": 10030.236769
+      },
+      "rtf": {
+        "p50": 1.1014965761159419,
+        "p95": 1.1417526264347826
+      },
+      "throughput": {
+        "audio_s_per_s": 0.90262334265789,
+        "req_per_s": 0.10465198175743652,
+        "chars_per_s": 14.546625464283677,
+        "words_per_s": 2.5116475621784766
+      },
+      "reps": [
+        {
+          "i": 1,
+          "valid": true,
+          "latency_ms": 9492.422962999999,
+          "rtf": 1.1005707783188405,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 2,
+          "valid": true,
+          "latency_ms": 9500.407969,
+          "rtf": 1.1014965761159419,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 3,
+          "valid": true,
+          "latency_ms": 9545.236864999999,
+          "rtf": 1.1066941292753623,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 4,
+          "valid": true,
+          "latency_ms": 9613.054942,
+          "rtf": 1.114557094724638,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 5,
+          "valid": true,
+          "latency_ms": 9323.346995,
+          "rtf": 1.080967767536232,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 6,
+          "valid": true,
+          "latency_ms": 9448.472603999999,
+          "rtf": 1.095475084521739,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 7,
+          "valid": true,
+          "latency_ms": 9340.391232,
+          "rtf": 1.0829439109565218,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 8,
+          "valid": true,
+          "latency_ms": 9500.003057,
+          "rtf": 1.1014496297971015,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 9,
+          "valid": true,
+          "latency_ms": 9537.689822,
+          "rtf": 1.1058191097971015,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 10,
+          "valid": true,
+          "latency_ms": 9430.056634,
+          "rtf": 1.0933398995942027,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 11,
+          "valid": true,
+          "latency_ms": 9847.616403,
+          "rtf": 1.1417526264347826,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 12,
+          "valid": true,
+          "latency_ms": 9414.238526000001,
+          "rtf": 1.0915059160579712,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 13,
+          "valid": true,
+          "latency_ms": 9527.909479,
+          "rtf": 1.1046851569855072,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 14,
+          "valid": true,
+          "latency_ms": 9440.969632,
+          "rtf": 1.0946051747246377,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 15,
+          "valid": true,
+          "latency_ms": 9399.333095,
+          "rtf": 1.0897777501449275,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 16,
+          "valid": true,
+          "latency_ms": 9627.038314,
+          "rtf": 1.1161783552463769,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 17,
+          "valid": true,
+          "latency_ms": 9738.482549,
+          "rtf": 1.1290994259710145,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 18,
+          "valid": true,
+          "latency_ms": 9834.394435,
+          "rtf": 1.140219644637681,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 19,
+          "valid": true,
+          "latency_ms": 10030.236769,
+          "rtf": 1.1629260022028987,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        },
+        {
+          "i": 20,
+          "valid": true,
+          "latency_ms": 9518.313263,
+          "rtf": 1.103572552231884,
+          "output_duration_s": 8.625,
+          "wav_bytes": 414044
+        }
+      ]
+    },
+    {
+      "backend": "nspeech",
+      "model": {
+        "name": "nspeech-kokoro",
+        "sha256": "4e52c4ae490135ead6919b0fcc92a77e4b9f1a2b87dff38eb45aa3b455316853"
+      },
+      "kind": "tts",
+      "mode": "engine",
+      "fixture_id": "voxline",
+      "threads": 6,
+      "concurrency": 1,
+      "streaming": false,
+      "cold_start_ms": 2588.584397,
+      "idle_rss_mib": 1404.52734375,
+      "peak_rss_mib": 1856.3828125,
+      "host": {
+        "loadavg_before": 5.12,
+        "loadavg_after": 6.48,
+        "host_polluted": true
+      },
+      "n_valid": 20,
+      "n_invalid": 0,
+      "latency_ms": {
+        "mean": 3016.9640742499996,
+        "p50": 3006.122425,
+        "p95": 3129.8537899999997,
+        "min": 2903.845513,
+        "max": 3131.3135660000003
+      },
+      "engine_ms": null,
+      "http_overhead_ms": null,
+      "ttfa_ms": {
+        "mean": 3016.9640742499996,
+        "p50": 3006.122425,
+        "p95": 3129.8537899999997,
+        "min": 2903.845513,
+        "max": 3131.3135660000003
+      },
+      "rtf": {
+        "p50": 0.8907029407407407,
+        "p95": 0.9273640859259259
+      },
+      "throughput": {
+        "audio_s_per_s": 1.1186742423636602,
+        "req_per_s": 0.33145903477441785,
+        "chars_per_s": 14.584197530074386,
+        "words_per_s": 2.9831313129697605
+      },
+      "reps": [
+        {
+          "i": 1,
+          "valid": true,
+          "latency_ms": 2994.2243980000003,
+          "rtf": 0.8871775994074076,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 2,
+          "valid": true,
+          "latency_ms": 2903.845513,
+          "rtf": 0.8603986705185186,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 3,
+          "valid": true,
+          "latency_ms": 3077.674228,
+          "rtf": 0.9119034749629629,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 4,
+          "valid": true,
+          "latency_ms": 3023.2069539999998,
+          "rtf": 0.8957650234074074,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 5,
+          "valid": true,
+          "latency_ms": 3018.5937310000004,
+          "rtf": 0.8943981425185186,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 6,
+          "valid": true,
+          "latency_ms": 2988.14088,
+          "rtf": 0.8853750755555555,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 7,
+          "valid": true,
+          "latency_ms": 3029.347673,
+          "rtf": 0.8975844957037038,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 8,
+          "valid": true,
+          "latency_ms": 3024.422522,
+          "rtf": 0.8961251917037037,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 9,
+          "valid": true,
+          "latency_ms": 2963.043384,
+          "rtf": 0.8779387804444445,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 10,
+          "valid": true,
+          "latency_ms": 2975.014714,
+          "rtf": 0.8814858411851851,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 11,
+          "valid": true,
+          "latency_ms": 3033.501152,
+          "rtf": 0.8988151561481481,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 12,
+          "valid": true,
+          "latency_ms": 2979.820272,
+          "rtf": 0.8829097102222222,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 13,
+          "valid": true,
+          "latency_ms": 3131.3135660000003,
+          "rtf": 0.9277966121481482,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 14,
+          "valid": true,
+          "latency_ms": 3028.5814800000003,
+          "rtf": 0.8973574755555556,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 15,
+          "valid": true,
+          "latency_ms": 2997.580932,
+          "rtf": 0.888172128,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 16,
+          "valid": true,
+          "latency_ms": 3129.8537899999997,
+          "rtf": 0.9273640859259259,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 17,
+          "valid": true,
+          "latency_ms": 2982.506046,
+          "rtf": 0.8837054951111112,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 18,
+          "valid": true,
+          "latency_ms": 2955.288464,
+          "rtf": 0.8756410263703704,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 19,
+          "valid": true,
+          "latency_ms": 3006.122425,
+          "rtf": 0.8907029407407407,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        },
+        {
+          "i": 20,
+          "valid": true,
+          "latency_ms": 3097.199361,
+          "rtf": 0.9176886995555555,
+          "output_duration_s": 3.375,
+          "wav_bytes": 162044
+        }
+      ]
+    }
+  ]
+}
