@@ -25,12 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   honest 400 when no timings exist anywhere).
 - SSE batch streaming for transcriptions (`stream=true` multipart
   field): `transcript.text.delta` / `transcript.text.done` events,
-  driven by a real streaming session where the engine has one.
+  for nspeech these events are driven by a real streaming session over the uploaded audio, for sherpa by the batch transcript sent as one delta (a streaming start that answers Unsupported also falls back to batch).
 - WebSocket streaming STT endpoint `GET
   /v1/audio/transcriptions/stream`: binary PCM in, partial/final
   JSON events out, with hello/ready gating and session limits.
-- Streaming TTS via `"stream": true` on `POST /v1/audio/speech`:
-  PCM sentence-chunked response.
+- Streaming TTS via `"stream": true` together with `"response_format": "pcm"` on `POST /v1/audio/speech`: PCM sentence-chunked response (`stream: true` with any other format is rejected).
 - OpenAI-style voice aliases (`alloy`, `echo`, `fable`, `onyx`,
   `nova`, `shimmer`, `af_alloy`) accepted by both engines' speech
   route, mapped to each engine's canonical voices.
@@ -53,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   download command) while the other keeps serving; a missing nspeech
   VAD pair disables only streaming. Capabilities report which
   directions actually loaded.
+- Registry entries for the two sherpa streaming Zipformer models
+  (`sherpa-streaming-zipformer-en-20M-2023-02-17` and
+  `sherpa-streaming-zipformer-en-2023-06-26`).
 - Bind-first startup readiness: the listener binds before the engine
   loads, so `/health` (and its `/healthz` alias) answers 200 during
   load while `/health/ready` stays 503 until the engine is loaded and
@@ -60,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The nspeech engine now reuses the candle device chosen at load time for every operation, fixing macOS Metal device-mismatch errors in batch transcription and synthesis.
+- Sherpa streaming `finish` now feeds a 480 ms silence pad before finishing, so trailing token pieces are not lost (for example "brothels" no longer truncates to "brothel").
 - `oris serve` now bounds only the graceful-shutdown drain (the 30
   second timeout starts when the shutdown signal fires, not when the
   server becomes ready), so healthy long-running servers and
