@@ -278,20 +278,20 @@ impl<'a> StreamSession<'a> {
                         if let Some(ev) = self.try_partial()? {
                             events.push(ev);
                         }
-                        if self.current_segment.len() >= MAX_SEGMENT_SAMPLES {
-                            if let Some(ev) = self.finalize_current_segment()? {
-                                events.push(ev);
-                            }
+                        if self.current_segment.len() >= MAX_SEGMENT_SAMPLES
+                            && let Some(ev) = self.finalize_current_segment()?
+                        {
+                            events.push(ev);
                         }
                     } else {
                         if self.in_speech {
                             self.current_segment.extend_from_slice(&chunk);
                             self.silence_frames += 1;
 
-                            if self.silence_frames >= self.pause_frames() {
-                                if let Some(ev) = self.finalize_current_segment()? {
-                                    events.push(ev);
-                                }
+                            if self.silence_frames >= self.pause_frames()
+                                && let Some(ev) = self.finalize_current_segment()?
+                            {
+                                events.push(ev);
                             }
                         }
 
@@ -332,10 +332,10 @@ impl<'a> StreamSession<'a> {
                 self.current_segment.extend_from_slice(&self.audio_buf);
             }
             self.audio_buf.clear();
-            if self.in_speech || !self.current_segment.is_empty() {
-                if let Some(ev) = self.finalize_current_segment()? {
-                    events.push(ev);
-                }
+            if (self.in_speech || !self.current_segment.is_empty())
+                && let Some(ev) = self.finalize_current_segment()?
+            {
+                events.push(ev);
             }
             self.reset_stream_state()?;
             Ok(events)
