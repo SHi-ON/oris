@@ -18,7 +18,7 @@ pub enum ModelsCommand {
     List,
     /// Download one or more models by name, or all models with --all.
     Download {
-        /// Model names from the registry.
+        /// Model name(s); run `oris models list` to see them (--all downloads every model).
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         names: Vec<String>,
         /// Download every registered model.
@@ -53,6 +53,12 @@ pub fn run(args: ModelsArgs, models_dir: Option<PathBuf>) -> Result<(), String> 
         }) => download_all(&names, all, offline, &dir),
         Some(ModelsCommand::Path { name }) => {
             let info = lookup(&name)?;
+            if !info.is_downloaded(&dir) {
+                eprintln!(
+                    "note: model `{name}` is not downloaded yet; \
+                     run `oris models download {name}`"
+                );
+            }
             println!("{}", model_path(info, &dir).display());
             Ok(())
         }
@@ -60,7 +66,7 @@ pub fn run(args: ModelsArgs, models_dir: Option<PathBuf>) -> Result<(), String> 
 }
 
 fn print_models_help() {
-    let cmd = <ModelsArgs as clap::Args>::augment_args(clap::Command::new("models"));
+    let mut cmd = <ModelsArgs as clap::Args>::augment_args(clap::Command::new("models"));
     let _ = cmd.print_help();
     println!();
 }
@@ -105,7 +111,7 @@ fn format_list(infos: &[ModelInfo], models_dir: &Path) -> String {
         .unwrap_or(4);
     let mut out = format!(
         "{:<name_w$} {:<kind_w$} {:>12} downloaded\n",
-        "name", "kind", "bytes"
+        "name", "kind", "size (bytes)"
     );
     for info in infos {
         out.push_str(&format!(
@@ -119,6 +125,20 @@ fn format_list(infos: &[ModelInfo], models_dir: &Path) -> String {
                 "no"
             },
         ));
+    }
+    out.push_str(
+        "kind: stt=speech-to-text, tts=text-to-speech, \
+         vad=voice activity detection, lexicon=pronunciation data; \
+         download with `oris models download <name>` or `--all`\n",
+    );
+    if infos
+        .iter()
+        .any(|i| i.name.starts_with("nspeech-") && !i.is_downloaded(models_dir))
+    {
+        out.push_str(
+            "note: nspeech models download from the assets-v1 release \
+             (https://github.com/SHi-ON/oris/releases/tag/assets-v1)\n",
+        );
     }
     out
 }
@@ -233,8 +253,18 @@ mod tests {
 
         let out = format_list(REGISTRY, dir.path());
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), REGISTRY.len() + 1);
-        assert!(lines[0].contains("name") && lines[0].contains("downloaded"));
+        // Header + footer + nspeech note (nspeech models are not
+        // downloaded in this temp dir).
+        assert_eq!(lines.len(), REGISTRY.len() + 3);
+        assert!(
+            lines[0].contains("name")
+                && lines[0].contains("size (bytes)")
+                && lines[0].contains("downloaded"),
+            "{}",
+            lines[0]
+        );
+        assert!(out.contains("oris models download"), "{out}");
+        assert!(out.contains("assets-v1"), "{out}");
         let vad = lines
             .iter()
             .find(|l| l.contains("sherpa-silero-vad-v5"))

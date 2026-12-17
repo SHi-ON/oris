@@ -8,19 +8,23 @@ mod serve;
 
 /// Speech-to-text and text-to-speech server that runs entirely on CPU.
 #[derive(Parser)]
-#[cfg(feature = "nspeech")]
-#[command(
-    name = "oris",
-    version,
-    long_version = "0.1.0 (engines: sherpa, nspeech)",
-    about
+#[cfg_attr(
+    feature = "nspeech",
+    command(
+        name = "oris",
+        version,
+        long_version = "0.1.0 (engines: sherpa, nspeech)",
+        about
+    )
 )]
-#[cfg(not(feature = "nspeech"))]
-#[command(
-    name = "oris",
-    version,
-    long_version = "0.1.0 (engines: sherpa)",
-    about
+#[cfg_attr(
+    not(feature = "nspeech"),
+    command(
+        name = "oris",
+        version,
+        long_version = "0.1.0 (engines: sherpa)",
+        about
+    )
 )]
 struct Cli {
     /// Directory holding downloaded models (env ORIS_MODELS_DIR, default ./models).

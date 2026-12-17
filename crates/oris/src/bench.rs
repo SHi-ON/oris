@@ -63,14 +63,18 @@ pub enum BenchCommand {
 #[derive(Debug, Args)]
 struct CommonBenchArgs {
     /// Inference backend.
-    #[cfg(feature = "nspeech")]
-    #[arg(long, value_enum, default_value_t = EngineArg::Sherpa)]
-    #[cfg(not(feature = "nspeech"))]
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = EngineArg::Sherpa,
-        help = "Inference backend. (nspeech requires a build with --features nspeech)"
+    #[cfg_attr(
+        feature = "nspeech",
+        arg(long, value_enum, default_value_t = EngineArg::Sherpa)
+    )]
+    #[cfg_attr(
+        not(feature = "nspeech"),
+        arg(
+            long,
+            value_enum,
+            default_value_t = EngineArg::Sherpa,
+            help = "Inference backend. (nspeech requires a build with --features nspeech)"
+        )
     )]
     engine: EngineArg,
     /// Which directions to measure.
@@ -181,7 +185,7 @@ pub fn run(args: BenchArgs, models_dir: Option<PathBuf>) -> Result<(), String> {
 }
 
 fn print_bench_help() {
-    let cmd = <BenchArgs as clap::Args>::augment_args(clap::Command::new("bench"));
+    let mut cmd = <BenchArgs as clap::Args>::augment_args(clap::Command::new("bench"));
     let _ = cmd.print_help();
     println!();
 }

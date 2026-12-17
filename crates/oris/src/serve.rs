@@ -50,14 +50,18 @@ pub enum EngineArg {
 #[derive(Debug, Args)]
 pub struct ServeArgs {
     /// Inference backend.
-    #[cfg(feature = "nspeech")]
-    #[arg(long, value_enum, default_value_t = EngineArg::Sherpa)]
-    #[cfg(not(feature = "nspeech"))]
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = EngineArg::Sherpa,
-        help = "Inference backend. (nspeech requires a build with --features nspeech)"
+    #[cfg_attr(
+        feature = "nspeech",
+        arg(long, value_enum, default_value_t = EngineArg::Sherpa)
+    )]
+    #[cfg_attr(
+        not(feature = "nspeech"),
+        arg(
+            long,
+            value_enum,
+            default_value_t = EngineArg::Sherpa,
+            help = "Inference backend. (nspeech requires a build with --features nspeech)"
+        )
     )]
     pub engine: EngineArg,
     /// Address to bind. Loopback by default; non-loopback warns (no auth).

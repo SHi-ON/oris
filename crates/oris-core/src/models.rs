@@ -575,6 +575,29 @@ pub fn download(
     }
 }
 
+/// Format a failed HTTP download. A 404 keeps the usual first line and
+/// gains a hint naming the assets-v1 release the nspeech files are
+/// published in; the temp file is removed by the caller, so no model
+/// files were written.
+fn download_error(info: &ModelInfo, err: ureq::Error) -> ModelError {
+    let message = err.to_string();
+    if matches!(err, ureq::Error::StatusCode(404)) {
+        ModelError::Download {
+            url: info.url.to_string(),
+            message: format!(
+                "{message}\nhint: model files are published in the assets-v1 release \
+                 (https://github.com/SHi-ON/oris/releases/tag/assets-v1); \
+                 no model files were written"
+            ),
+        }
+    } else {
+        ModelError::Download {
+            url: info.url.to_string(),
+            message,
+        }
+    }
+}
+
 fn download_to_tmp(
     info: &ModelInfo,
     mut out: fs::File,
@@ -588,10 +611,7 @@ fn download_to_tmp(
     let mut response = agent
         .get(info.url)
         .call()
-        .map_err(|e| ModelError::Download {
-            url: info.url.to_string(),
-            message: e.to_string(),
-        })?;
+        .map_err(|e| download_error(info, e))?;
     let reader = response.body_mut().as_reader();
     let (downloaded, actual) = stream_bounded(info, reader, &mut out, progress)?;
     out.flush()?;
@@ -751,6 +771,26 @@ mod tests {
             "expected SizeMismatch, got {err:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_404_error_carries_assets_hint() {
+        let info = find("nspeech-moonshine").unwrap();
+        let err = download_error(info, ureq::Error::StatusCode(404));
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with(&format!(
+                "download of {} failed: http status: 404",
+                info.url
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains("assets-v1"), "{msg}");
+        assert!(msg.contains("no model files were written"), "{msg}");
+
+        let err = download_error(info, ureq::Error::StatusCode(500));
+        let msg = err.to_string();
+        assert!(!msg.contains("assets-v1"), "{msg}");
     }
 
     #[test]
