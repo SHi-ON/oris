@@ -32,13 +32,13 @@ use std::path::Path;
 #[cfg(feature = "nspeech")]
 use std::path::PathBuf;
 #[cfg(feature = "nspeech")]
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 #[cfg(feature = "nspeech")]
 use std::time::Instant;
 
 use oris_core::{
-    Audio16kMono, Engine, EngineError, EngineInfo, SynthAudio, SynthOpts, TranscribeOpts,
-    Transcript, VoiceInfo,
+    Audio16kMono, Engine, EngineError, EngineInfo, StreamSttOpts, StreamingSttSession, SynthAudio,
+    SynthOpts, TranscribeOpts, Transcript, VoiceInfo,
 };
 
 #[cfg(feature = "nspeech")]
@@ -143,7 +143,7 @@ fn init_rayon_pool(threads: i32) -> Result<(), EngineError> {
 /// Moonshine is English-only: a non-English `language` option is
 /// rejected (mirroring the sherpa whisper-tiny.en wording); empty or
 /// whitespace-only values count as unset.
-fn check_language(language: Option<&str>) -> Result<(), EngineError> {
+pub(crate) fn check_language(language: Option<&str>) -> Result<(), EngineError> {
     let Some(language) = language else {
         return Ok(());
     };
@@ -172,8 +172,11 @@ fn check_voice(voice: &str) -> Result<(), EngineError> {
 /// feature this is a stub: [`NspeechEngine::load`] always fails and
 /// the trait methods return [`EngineError::Unsupported`].
 pub struct NspeechEngine {
+    /// `Arc` so a streaming session can own a clone and outlive the
+    /// borrow `start_stt_stream` is handed (`Box<dyn ...>` has no
+    /// lifetime tie to `&self`); batch paths deref through it.
     #[cfg(feature = "nspeech")]
-    moonshine: MoonshineModel,
+    moonshine: Arc<MoonshineModel>,
     #[cfg(feature = "nspeech")]
     kokoro: KokoroModel,
     #[cfg(feature = "nspeech")]
@@ -188,6 +191,10 @@ pub struct NspeechEngine {
 impl NspeechEngine {
     pub(crate) fn moonshine(&self) -> &MoonshineModel {
         &self.moonshine
+    }
+
+    pub(crate) fn moonshine_arc(&self) -> Arc<MoonshineModel> {
+        Arc::clone(&self.moonshine)
     }
 
     pub(crate) fn assets_dir(&self) -> &Path {
@@ -242,7 +249,7 @@ impl NspeechEngine {
                 .map_err(|e| EngineError::Model(e.to_string()))?;
 
             Ok(Self {
-                moonshine,
+                moonshine: Arc::new(moonshine),
                 kokoro,
                 phonemizer,
                 voice_path: assets.join("kokoro-af_heart.safetensors"),
@@ -351,6 +358,13 @@ impl Engine for NspeechEngine {
                 sample_rate: 24_000,
             })
         }
+    }
+
+    fn start_stt_stream(
+        &self,
+        opts: &StreamSttOpts,
+    ) -> Result<Box<dyn StreamingSttSession>, EngineError> {
+        crate::stream::start_stt_stream(self, opts)
     }
 }
 

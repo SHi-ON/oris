@@ -29,8 +29,10 @@
 use std::collections::VecDeque;
 #[cfg(not(feature = "nspeech"))]
 use std::marker::PhantomData;
+#[cfg(feature = "nspeech")]
+use std::sync::Arc;
 
-use oris_core::EngineError;
+use oris_core::{EngineError, StreamSttOpts, StreamingSttSession};
 
 #[cfg(feature = "nspeech")]
 use candle_core::Device;
@@ -43,8 +45,8 @@ use crate::NspeechEngine;
 
 impl NspeechEngine {
     /// Start a streaming STT session (VAD segmentation + Moonshine
-    /// streaming decode) borrowing this engine. See [`StreamSession`].
-    pub fn stream_session(&self) -> Result<StreamSession<'_>, EngineError> {
+    /// streaming decode) over this engine. See [`StreamSession`].
+    pub fn stream_session(&self) -> Result<StreamSession, EngineError> {
         StreamSession::new(self)
     }
 }
@@ -95,6 +97,10 @@ pub struct StreamConfig {
     /// the next segment; duplicated words are stripped on merge.
     /// `0` disables overlap (plain upstream per-segment behaviour).
     pub overlap_ms: usize,
+    /// Force-finalize a segment at this many ms of decode buffer.
+    /// `0` means the 55 s hard cap; values above 55 s are clamped to
+    /// it (see `MAX_SEGMENT_SAMPLES`).
+    pub max_segment_ms: u32,
 }
 
 impl Default for StreamConfig {
@@ -107,6 +113,7 @@ impl Default for StreamConfig {
             stream_update_interval_ms: 500,
             stream_min_audio_ms: 500,
             overlap_ms: 1500,
+            max_segment_ms: MAX_SEGMENT_MS,
         }
     }
 }
@@ -119,8 +126,8 @@ const VAD_CHUNK_SIZE: usize = 512;
 /// `transcribe` falls back to its internal VAD split above 60 s
 /// (which loads assets from a hardcoded relative dir), so streaming
 /// segments must stay below that bound.
-#[cfg(feature = "nspeech")]
 const MAX_SEGMENT_SAMPLES: usize = 55 * 16_000;
+const MAX_SEGMENT_MS: u32 = (MAX_SEGMENT_SAMPLES / 16) as u32;
 
 /// Streaming STT session over a loaded [`NspeechEngine`].
 ///
@@ -129,11 +136,11 @@ const MAX_SEGMENT_SAMPLES: usize = 55 * 16_000;
 /// the final [`StreamSession::finish`]. Without the `nspeech`
 /// feature, construction fails with a rebuild hint (mirroring
 /// [`NspeechEngine::load`]).
-pub struct StreamSession<'a> {
+pub struct StreamSession {
     config: StreamConfig,
     committed_text: String,
     #[cfg(feature = "nspeech")]
-    model: &'a MoonshineModel,
+    model: Arc<MoonshineModel>,
     #[cfg(feature = "nspeech")]
     device: Device,
     #[cfg(feature = "nspeech")]
@@ -161,22 +168,19 @@ pub struct StreamSession<'a> {
     #[cfg(feature = "nspeech")]
     audio_buf: Vec<f32>,
     #[cfg(not(feature = "nspeech"))]
-    _phantom: PhantomData<&'a NspeechEngine>,
+    _phantom: PhantomData<NspeechEngine>,
 }
 
-impl<'a> StreamSession<'a> {
+impl StreamSession {
     /// New session with [`StreamConfig::default()`]. Loads the
     /// Silero VAD (`vad16_q8_0.gguf` + `vad16.config.json.zst`) from
     /// the engine's assets directory.
-    pub fn new(engine: &'a NspeechEngine) -> Result<Self, EngineError> {
+    pub fn new(engine: &NspeechEngine) -> Result<Self, EngineError> {
         Self::with_config(engine, StreamConfig::default())
     }
 
     /// New session with an explicit config.
-    pub fn with_config(
-        engine: &'a NspeechEngine,
-        config: StreamConfig,
-    ) -> Result<Self, EngineError> {
+    pub fn with_config(engine: &NspeechEngine, config: StreamConfig) -> Result<Self, EngineError> {
         #[cfg(not(feature = "nspeech"))]
         {
             let _ = (engine, &config);
@@ -200,7 +204,7 @@ impl<'a> StreamSession<'a> {
             Ok(Self {
                 config,
                 committed_text: String::new(),
-                model: engine.moonshine(),
+                model: engine.moonshine_arc(),
                 device,
                 vad_stream,
                 moonshine_stream,
@@ -278,7 +282,7 @@ impl<'a> StreamSession<'a> {
                         if let Some(ev) = self.try_partial()? {
                             events.push(ev);
                         }
-                        if self.current_segment.len() >= MAX_SEGMENT_SAMPLES
+                        if self.current_segment.len() >= self.max_segment_samples()
                             && let Some(ev) = self.finalize_current_segment()?
                         {
                             events.push(ev);
@@ -357,6 +361,11 @@ impl<'a> StreamSession<'a> {
             self.segment_index = 0;
             self.reset_stream_state()
         }
+    }
+
+    #[cfg(feature = "nspeech")]
+    fn max_segment_samples(&self) -> usize {
+        clamped_max_segment_ms(self.config.max_segment_ms) as usize * 16
     }
 
     #[cfg(feature = "nspeech")]
@@ -464,6 +473,116 @@ impl<'a> StreamSession<'a> {
         self.total_samples_processed = 0;
         Ok(())
     }
+}
+
+/// `endpoint_silence_ms` mapped to the nspeech pause duration,
+/// clamped to the design range (400-3000 ms).
+fn clamped_pause_ms(ms: u32) -> f32 {
+    ms.clamp(400, 3_000) as f32
+}
+
+/// `max_segment_ms` mapped to this adapter's segment cap: `0` means
+/// unset (the 55 s default); anything above 55 s clamps down, since
+/// segments must stay below the upstream 60 s internal-split bound.
+fn clamped_max_segment_ms(ms: u32) -> u32 {
+    if ms == 0 {
+        MAX_SEGMENT_MS
+    } else {
+        ms.min(MAX_SEGMENT_MS)
+    }
+}
+
+fn sec_to_ms(sec: f64) -> u64 {
+    (sec.max(0.0) * 1_000.0) as u64
+}
+
+/// Map one inherent-API event onto the core trait event: segment
+/// index becomes the 1-based `segment`, seconds become ms. `text`
+/// keeps this API's overlap-stripped segment-local wording.
+fn map_trait_event(ev: StreamEvent) -> oris_core::StreamEvent {
+    match ev {
+        StreamEvent::Partial {
+            text,
+            segment_index,
+            start_sec,
+            end_sec,
+            ..
+        } => oris_core::StreamEvent::Partial {
+            text,
+            segment: segment_index,
+            start_ms: sec_to_ms(start_sec),
+            end_ms: sec_to_ms(end_sec),
+        },
+        StreamEvent::Final {
+            text,
+            segment_index,
+            start_sec,
+            end_sec,
+            ..
+        } => oris_core::StreamEvent::Final {
+            text,
+            segment: segment_index,
+            start_ms: sec_to_ms(start_sec),
+            end_ms: sec_to_ms(end_sec),
+        },
+    }
+}
+
+/// `oris_core::StreamingSttSession` adapter over [`StreamSession`]
+/// (the inherent API behind `NspeechEngine::stream_session`). The
+/// session owns an `Arc` clone of the model, so the boxed trait
+/// object is `'static` despite `start_stt_stream` borrowing `&self`.
+struct TraitSessionAdapter {
+    inner: StreamSession,
+    started: bool,
+}
+
+impl StreamingSttSession for TraitSessionAdapter {
+    fn push(&mut self, samples: &[f32]) -> Result<Vec<oris_core::StreamEvent>, EngineError> {
+        self.started = true;
+        Ok(self
+            .inner
+            .push(samples)?
+            .into_iter()
+            .map(map_trait_event)
+            .collect())
+    }
+
+    fn finish(&mut self) -> Result<Vec<oris_core::StreamEvent>, EngineError> {
+        self.started = true;
+        Ok(self
+            .inner
+            .finish()?
+            .into_iter()
+            .map(map_trait_event)
+            .collect())
+    }
+
+    fn configure(&mut self, opts: &StreamSttOpts) {
+        if !self.started {
+            self.inner.config.pause_duration_ms = clamped_pause_ms(opts.endpoint_silence_ms);
+            self.inner.config.max_segment_ms = clamped_max_segment_ms(opts.max_segment_ms);
+        }
+    }
+}
+
+/// Start a trait streaming session on `engine` (the
+/// `Engine::start_stt_stream` implementation for nspeech).
+pub(crate) fn start_stt_stream(
+    engine: &NspeechEngine,
+    opts: &StreamSttOpts,
+) -> Result<Box<dyn StreamingSttSession>, EngineError> {
+    crate::engine::check_language(opts.language.as_deref())?;
+    let config = StreamConfig {
+        pause_duration_ms: clamped_pause_ms(opts.endpoint_silence_ms),
+        max_segment_ms: clamped_max_segment_ms(opts.max_segment_ms),
+        ..StreamConfig::default()
+    };
+    let session = StreamSession::with_config(engine, config)?;
+    Ok(Box::new(TraitSessionAdapter {
+        inner: session,
+        started: false,
+    }))
 }
 
 #[cfg(feature = "nspeech")]
@@ -620,6 +739,58 @@ mod tests {
         );
         assert_eq!(longest_common_prefix("abc", "xyz"), "");
         assert_eq!(longest_common_prefix("same", "same"), "same");
+    }
+
+    #[test]
+    fn trait_event_mapping_uses_segment_index_and_ms() {
+        let partial = map_trait_event(StreamEvent::Partial {
+            text: "ask not".into(),
+            stable_text: "ask".into(),
+            segment_index: 2,
+            start_sec: 1.25,
+            end_sec: 3.5,
+        });
+        assert_eq!(
+            partial,
+            oris_core::StreamEvent::Partial {
+                text: "ask not".into(),
+                segment: 2,
+                start_ms: 1_250,
+                end_ms: 3_500,
+            }
+        );
+        let fin = map_trait_event(StreamEvent::Final {
+            text: "what".into(),
+            committed_text: "ask not what".into(),
+            segment_index: 2,
+            start_sec: 3.5,
+            end_sec: 4.0,
+        });
+        assert_eq!(
+            fin,
+            oris_core::StreamEvent::Final {
+                text: "what".into(),
+                segment: 2,
+                start_ms: 3_500,
+                end_ms: 4_000,
+            }
+        );
+    }
+
+    #[test]
+    fn pause_and_segment_clamps() {
+        assert_eq!(clamped_pause_ms(0), 400.0);
+        assert_eq!(clamped_pause_ms(1_200), 1_200.0);
+        assert_eq!(clamped_pause_ms(99_999), 3_000.0);
+        assert_eq!(clamped_max_segment_ms(0), 55_000);
+        assert_eq!(clamped_max_segment_ms(10_000), 10_000);
+        assert_eq!(clamped_max_segment_ms(999_999), 55_000);
+        assert_eq!(StreamConfig::default().max_segment_ms, 55_000);
+        // 55 s at 16 samples/ms is 880_000 samples; the ms/samples
+        // conversions must agree (16 samples per ms, not per second).
+        assert_eq!(MAX_SEGMENT_MS, 55_000);
+        assert_eq!(MAX_SEGMENT_SAMPLES, 880_000);
+        assert_eq!(MAX_SEGMENT_SAMPLES as u32, MAX_SEGMENT_MS * 16);
     }
 
     #[test]
