@@ -1,0 +1,61 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-17
+
+### Added
+
+- CPU speech-to-text and text-to-speech via two engines selectable with
+  `--engine sherpa|nspeech` (default `sherpa`): the `sherpa` engine is
+  included in the default build, and `nspeech` is available with
+  `cargo build --release --features nspeech`.
+- HTTP server (`oris serve`, binding to `127.0.0.1:18080` by default) with
+  transcription, speech synthesis, voice listing, health, and
+  `GET /v1/capabilities` endpoints; speech responses are `wav` or `pcm`,
+  and transcription uploads expect a 16 kHz mono WAV file in the `file` field.
+- Model management commands (`oris models list|download|path`): downloads
+  are verified against pinned SHA-256 hashes and stored under `./models`
+  by default, and installed model files are hash-verified on the download path.
+- Built-in benchmark harness (`oris bench engine|server`) with fixtures,
+  timing helpers, JSON result output, and table output; canonical results
+  are summarized in `docs/benchmarks.md`.
+- OpenAI-compatible response shapes for the HTTP speech endpoints, a
+  language field on transcription requests, and a 413 response for oversized
+  request bodies.
+- Concurrency limit for engine work in the server and bounds on speech inputs.
+- A systemd user service draft for `oris serve`.
+- Workspace crate manifests prepared for crates.io publication.
+- Quickstart, benchmark highlights, and engine documentation in the README,
+  plus the canonical benchmark results documented in `docs/benchmarks.md`.
+
+### Changed
+
+- The `nspeech` engine builds its rayon global thread pool once instead of
+  per load, so `--threads` takes effect for the engine's lifetime.
+- NSpeech GGUF model hashes in the registry were re-pinned to the canonical
+  sorted builds (`moonshine_q8_0.gguf`, `kokoro_q8_0.gguf`, `vad16_q8_0.gguf`),
+  distributed through the separate `assets-v1` release.
+- CI dependencies are locked, and clippy and tests also run with the
+  `nspeech` feature enabled.
+
+### Fixed
+
+- Server hardening: audio decode, encoding, and model loading run on blocking
+  threads instead of the async runtime, and the server shuts down cleanly on
+  SIGTERM.
+- Non-English `language` values are rejected for `nspeech` transcription.
+- Bench fixture downloads and model install paths are hardened against
+  unsafe destinations.
+- The Kokoro model candidate search continues past a missing lexicon instead
+  of stopping at the first candidate.
+- Test WAV readers scale samples by the actual bit width.
+- A clippy warning (`vec_init_then_push`) in the bench fixture lookup.
+
+[Unreleased]: https://github.com/SHi-ON/oris/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/SHi-ON/oris/releases/tag/v0.1.0
