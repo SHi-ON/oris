@@ -27,9 +27,9 @@ fn env_floor_refuses_live_download_before_network() {
     // test, so no other thread reads the environment concurrently.
     unsafe {
         std::env::set_var("ORIS_MIN_FREE_BYTES", u64::MAX.to_string());
-        let result = download(info, &dir, false, &mut |_, _| {});
+        let live = download(info, &dir, false, &mut |_, _| {});
         std::env::remove_var("ORIS_MIN_FREE_BYTES");
-        result
+        live
     };
 
     let err = result.unwrap_err();
