@@ -37,6 +37,7 @@ pub const STT_FIXTURE_SHA256: &str =
 const STT_TARBALL_INNER: &str = "sherpa-onnx-whisper-tiny.en/test_wavs/0.wav";
 const HOST_POLLUTED_LOAD1: f64 = 6.0;
 const CHILD_READY_TIMEOUT: Duration = Duration::from_secs(300);
+const CHILD_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1455,8 +1456,10 @@ impl ServerGuard {
     }
 
     fn kill_and_wait(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        stop_child(&mut self.child);
     }
 
     fn shutdown(mut self) {
@@ -1469,6 +1472,51 @@ impl Drop for ServerGuard {
     fn drop(&mut self) {
         self.kill_and_wait();
     }
+}
+
+/// Stop a spawned serve child: ask it to exit on SIGTERM (Unix),
+/// wait up to `CHILD_SHUTDOWN_GRACE` for it to comply, then
+/// force-kill and reap it. Without the grace bound a stuck drain
+/// would stall cell teardown; without SIGTERM the child never gets
+/// to shut down cleanly. Off Unix there is no SIGTERM in std, so
+/// force-kill immediately.
+fn stop_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: `child` is a live, not-yet-waited process spawned
+        // by this process, so its pid cannot have been reused.
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        if wait_child_exit(child, CHILD_SHUTDOWN_GRACE) {
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn wait_child_exit(child: &mut Child, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Whether anything already accepts connections on the bench port.
+/// A foreign `oris serve` answering readiness while our child died
+/// on bind would silently benchmark the wrong server, so the port
+/// is probed before spawning (and the child re-checked after the
+/// first ready response below).
+fn port_accepts_connections(port: u16) -> bool {
+    TcpStream::connect(("127.0.0.1", port)).is_ok()
 }
 
 fn verify_port_free(port: u16) {
@@ -1496,6 +1544,12 @@ fn spawn_server(
     port: u16,
     threads: u32,
 ) -> Result<(ServerGuard, f64), String> {
+    if port_accepts_connections(port) {
+        return Err(format!(
+            "port {port} already accepts connections; stop the running \
+             `oris serve` first or pass --port to bench server"
+        ));
+    }
     let exe = std::env::current_exe().map_err(|e| format!("locating current exe: {e}"))?;
     let start = Instant::now();
     let child = Command::new(&exe)
@@ -1523,6 +1577,15 @@ fn spawn_server(
         }
         match agent.get(&ready_url).call() {
             Ok(response) if response.status().as_u16() == 200 => {
+                // Something answered ready; make sure it is our
+                // child and it is still running (a foreign server
+                // can win the port while our child dies on bind).
+                if let Ok(Some(status)) = guard.child.try_wait() {
+                    return Err(format!(
+                        "bench server child exited early ({status}) before answering \
+                         {ready_url}; the port may be in use or the engine failed to load"
+                    ));
+                }
                 return Ok((guard, elapsed_ms(start)));
             }
             _ => {}
@@ -2118,6 +2181,46 @@ mod tests {
             nspeech_pool_once_hint("rayon global thread pool was already initialized").is_some()
         );
         assert!(nspeech_pool_once_hint("model file not found: moonshine_q8_0.gguf").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_child_terminates_live_child_within_grace() {
+        let mut sleeper = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        // A short grace of patience is not enough to exit on its own...
+        assert!(
+            !wait_child_exit(&mut sleeper, Duration::from_millis(50)),
+            "sleep must still be running after a short grace"
+        );
+        // ...but stop_child's SIGTERM ends it well within the
+        // force-kill grace, and it is reaped (try_wait reports a
+        // status instead of leaving a zombie).
+        let start = Instant::now();
+        stop_child(&mut sleeper);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "SIGTERM should stop sleep promptly, took {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(sleeper.try_wait(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn port_accepts_connections_tracks_listener() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(port_accepts_connections(port), "bound port must accept");
+        drop(listener);
+        assert!(
+            !port_accepts_connections(port),
+            "released port must refuse connections"
+        );
     }
 
     #[test]

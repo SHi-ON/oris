@@ -38,6 +38,9 @@ oris-sherpa = { workspace = true, optional = true }
 oris-nspeech = { workspace = true, optional = true }
 futures-util = "0.3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 # Live WebSocket smoke client (integration tests); not shipped in the binary.

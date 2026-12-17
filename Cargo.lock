@@ -2075,6 +2075,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hound",
+ "libc",
  "oris-core",
  "oris-nspeech",
  "oris-sherpa",

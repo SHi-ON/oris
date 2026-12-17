@@ -2540,11 +2540,13 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     }
 
     let ready_shutdown = Arc::clone(&ready);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = axum::serve(listener, build_router_with_request_log(state, request_log))
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             ready_shutdown.store(false, Ordering::SeqCst);
             eprintln!("oris serve: shutdown signal received, shutting down");
+            let _ = shutdown_tx.send(());
         });
     let mut serving_task = tokio::spawn(async move { serving.await });
 
@@ -2603,15 +2605,28 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     ready.store(true, Ordering::SeqCst);
     eprintln!("oris serve: listening on http://{addr} (ready)");
 
-    // Bound the graceful drain: idle exits stay prompt, but a stuck
-    // connection must not hold the process open forever.
-    match tokio::time::timeout(Duration::from_secs(30), &mut serving_task).await {
-        Ok(Ok(Ok(()))) => Ok(()),
-        Ok(Ok(Err(e))) => Err(format!("serving: {e}")),
-        Ok(Err(e)) => Err(format!("serving task failed: {e}")),
-        Err(_) => {
-            eprintln!("oris serve: shutdown timeout; forcing exit");
-            std::process::exit(0);
+    // Bound only the graceful drain, starting when the shutdown
+    // signal fires (signalled on `shutdown_rx` by the graceful
+    // shutdown future above): idle exits stay prompt, but a stuck
+    // connection must not hold the process open forever. The timeout
+    // must not cover normal serving, or a healthy server would be
+    // killed 30 seconds after becoming ready.
+    tokio::select! {
+        result = &mut serving_task => match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!("serving: {e}")),
+            Err(e) => Err(format!("serving task failed: {e}")),
+        },
+        _ = &mut shutdown_rx => {
+            match tokio::time::timeout(Duration::from_secs(30), &mut serving_task).await {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(e))) => Err(format!("serving: {e}")),
+                Ok(Err(e)) => Err(format!("serving task failed: {e}")),
+                Err(_) => {
+                    eprintln!("oris serve: shutdown timeout; forcing exit");
+                    std::process::exit(0);
+                }
+            }
         }
     }
 }

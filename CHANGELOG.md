@@ -55,6 +55,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `oris serve` now bounds only the graceful-shutdown drain (the 30
+  second timeout starts when the shutdown signal fires, not when the
+  server becomes ready), so healthy long-running servers and
+  `bench server` children are no longer killed 30 seconds after
+  startup. `bench server` also fails fast when its port is already
+  in use instead of benchmarking a foreign server.
 - Model downloads now refuse to start when the models filesystem has
   less free space than the install needs (artifact plus extracted
   files, with a 1.25x margin), instead of filling the disk mid-download
