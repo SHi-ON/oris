@@ -21,9 +21,16 @@ pinned SHA-256 hashes and stored under `./models` by default:
 
 ```sh
 ./target/release/oris models list
-./target/release/oris models download --all
+./target/release/oris models download sherpa-whisper-tiny-en sherpa-kokoro-int8-en sherpa-lexicon-en-us sherpa-silero-vad-v5
 ./target/release/oris models path <name>
 ```
+
+The `nspeech` model files download from the `assets-v1` release of
+this repository (published with v0.1.0; if that release is
+unavailable in your environment, those entries return 404). Model
+names come from `oris models list`; `oris models path <name>` prints
+where a named model lives (or would live). `./target/release/oris models download --all`
+downloads every registered model, sherpa and nspeech alike.
 
 Start the server. It binds to `127.0.0.1:18080` by default:
 
@@ -32,9 +39,11 @@ Start the server. It binds to `127.0.0.1:18080` by default:
 ```
 
 Check readiness, list voices, transcribe a 16 kHz mono WAV file, and
-synthesize speech:
+synthesize speech. Copy the bundled test clip from the downloaded
+whisper model (its `test_wavs/0.wav` fixture) to `clip.wav` first:
 
 ```sh
+cp models/sherpa-onnx-whisper-tiny.en/test_wavs/0.wav clip.wav
 curl http://127.0.0.1:18080/health/ready
 curl http://127.0.0.1:18080/v1/audio/voices
 curl -F file=@clip.wav http://127.0.0.1:18080/v1/audio/transcriptions
@@ -50,12 +59,17 @@ expects a 16 kHz mono WAV upload in the `file` field and returns JSON
 with a `text` field. `GET /v1/capabilities` reports the engine, voices,
 and sample rates of the running server.
 
-Run the built-in benchmarks (see [Benchmarks](#benchmarks)):
+Run the built-in benchmarks (see [Benchmarks](#benchmarks)). This
+reduced example runs in minutes:
 
 ```sh
-./target/release/oris bench engine --engine sherpa --out bench-engine.json
-./target/release/oris bench server --engine sherpa --out bench-server.json
+./target/release/oris bench engine --engine sherpa --reps 3 --warmup 1 --threads 4 --out bench-engine.json
+./target/release/oris bench server --engine sherpa --reps 3 --warmup 1 --threads 4 --out bench-server.json
 ```
+
+Warning: with default settings (20 reps, 3 warmups, and the full
+thread and concurrency sweeps) a complete benchmark run takes
+roughly 90 minutes.
 
 The binary provides three subcommands:
 

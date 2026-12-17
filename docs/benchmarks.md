@@ -216,6 +216,10 @@ matters more than aggregate throughput, run at concurrency 1. The full
 per-fixture window cells are in the server-mode result files (only the
 sherpa long-fixture file is published in this repository).
 
+Throughput saturates as concurrency grows: an audit probe at 2 engine
+threads found the knee at about 8 clients, with concurrency 12 giving
+no further gain.
+
 ## Memory and cold start
 
 Cold start (model load, excluded from latency) and peak resident memory
