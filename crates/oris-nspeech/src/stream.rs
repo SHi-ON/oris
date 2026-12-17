@@ -196,18 +196,29 @@ impl StreamSession {
             // `get_device()` can mint a second Metal instance, which
             // candle rejects against the loaded weights (see the
             // device note in `engine.rs`).
-            let device = engine.device().clone();
+            let Some(moonshine) = engine.moonshine_arc() else {
+                return Err(EngineError::Unsupported(
+                    "nspeech streaming STT is not available: no STT model is loaded \
+                     (nspeech-moonshine)"
+                        .into(),
+                ));
+            };
+            let Some(device) = engine.device().map(|d| (*d).clone()) else {
+                return Err(EngineError::Unsupported(
+                    "nspeech streaming STT is not available: engine device is not loaded"
+                        .into(),
+                ));
+            };
             let vad = SileroVad::load_from_gguf_mmap(engine.assets_dir(), &device)
                 .map_err(|e| EngineError::Model(e.to_string()))?;
             let vad_stream =
                 VadStream::new(vad, &device).map_err(|e| EngineError::Model(e.to_string()))?;
-            let moonshine_stream = engine
-                .moonshine()
-                .stream_new(config.stream_update_interval_ms, config.stream_min_audio_ms);
+            let moonshine_stream =
+                moonshine.stream_new(config.stream_update_interval_ms, config.stream_min_audio_ms);
             Ok(Self {
                 config,
                 committed_text: String::new(),
-                model: engine.moonshine_arc(),
+                model: moonshine,
                 device,
                 vad_stream,
                 moonshine_stream,

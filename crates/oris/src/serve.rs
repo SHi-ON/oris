@@ -2103,7 +2103,7 @@ fn load_engine(
         EngineArg::Nspeech => {
             #[cfg(feature = "nspeech")]
             {
-                let engine = oris_nspeech::NspeechEngine::load(models_dir, threads)
+                let engine = oris_nspeech::NspeechEngine::load_partial(models_dir, threads)
                     .map_err(|e| e.to_string())?;
                 Ok(Arc::new(engine))
             }

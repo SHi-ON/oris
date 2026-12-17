@@ -79,11 +79,41 @@ const REQUIRED_FILES: [(&str, &str); 10] = [
     ("vad16.config.json.zst", "nspeech-silero-vad-config"),
 ];
 
-/// Resolve `<models_dir>/nspeech/`, erroring on the first missing file.
+/// Batch-STT asset set (Moonshine), paired with registry names.
 #[cfg(feature = "nspeech")]
-fn resolve_assets(models_dir: &Path) -> Result<PathBuf, EngineError> {
+const STT_FILES: [(&str, &str); 3] = [
+    ("moonshine_q8_0.gguf", "nspeech-moonshine"),
+    ("moonshine-config.json", "nspeech-moonshine-config"),
+    ("moonshine-tokenizer.json", "nspeech-moonshine-tokenizer"),
+];
+
+/// TTS asset set (Kokoro plus phonemizer dictionaries).
+#[cfg(feature = "nspeech")]
+const TTS_FILES: [(&str, &str); 5] = [
+    ("kokoro_q8_0.gguf", "nspeech-kokoro"),
+    ("kokoro-config.json", "nspeech-kokoro-config"),
+    (
+        "kokoro-af_heart.safetensors",
+        "nspeech-kokoro-voice-af-heart",
+    ),
+    ("us_gold.json", "nspeech-us-gold"),
+    ("us_silver.json", "nspeech-us-silver"),
+];
+
+/// Streaming-only asset set (Silero VAD pair); batch STT does not
+/// need these files.
+#[cfg(feature = "nspeech")]
+const VAD_FILES: [(&str, &str); 2] = [
+    ("vad16_q8_0.gguf", "nspeech-silero-vad"),
+    ("vad16.config.json.zst", "nspeech-silero-vad-config"),
+];
+
+/// Resolve `<models_dir>/nspeech/`, erroring on the first missing
+/// file in `files`.
+#[cfg(feature = "nspeech")]
+fn resolve_assets(models_dir: &Path, files: &[(&str, &str)]) -> Result<PathBuf, EngineError> {
     let dir = models_dir.join("nspeech");
-    for (file, registry_name) in REQUIRED_FILES {
+    for &(file, registry_name) in files {
         let path = dir.join(file);
         if !path.is_file() {
             return Err(EngineError::Model(format!(
@@ -197,30 +227,35 @@ pub struct NspeechEngine {
     /// `Arc` so a streaming session can own a clone and outlive the
     /// borrow `start_stt_stream` is handed (`Box<dyn ...>` has no
     /// lifetime tie to `&self`); batch paths deref through it.
+    /// `None` on a partial install with no STT set loaded.
     #[cfg(feature = "nspeech")]
-    moonshine: Arc<MoonshineModel>,
+    moonshine: Option<Arc<MoonshineModel>>,
+    /// `None` on a partial install with no TTS set loaded.
     #[cfg(feature = "nspeech")]
-    kokoro: KokoroModel,
+    kokoro: Option<KokoroModel>,
     #[cfg(feature = "nspeech")]
-    phonemizer: Phonemizer,
+    phonemizer: Option<Phonemizer>,
     #[cfg(feature = "nspeech")]
     voice_path: PathBuf,
     #[cfg(feature = "nspeech")]
     assets_dir: PathBuf,
     /// Device chosen once at load; all operations run on it (see the
     /// module docs on why it must not be re-resolved per operation).
+    /// `None` only when no half loaded (see [`NspeechEngine::load_partial`]
+    /// rejecting that case), so a constructed engine with a loaded
+    /// half always carries one.
     #[cfg(feature = "nspeech")]
-    device: candle_core::Device,
+    device: Option<candle_core::Device>,
+    /// Whether both Silero VAD files were present at load; streaming
+    /// STT needs them on top of the STT set.
+    #[cfg(feature = "nspeech")]
+    streaming_vad: bool,
 }
 
 #[cfg(feature = "nspeech")]
 impl NspeechEngine {
-    pub(crate) fn moonshine(&self) -> &MoonshineModel {
-        &self.moonshine
-    }
-
-    pub(crate) fn moonshine_arc(&self) -> Arc<MoonshineModel> {
-        Arc::clone(&self.moonshine)
+    pub(crate) fn moonshine_arc(&self) -> Option<Arc<MoonshineModel>> {
+        self.moonshine.as_ref().map(Arc::clone)
     }
 
     pub(crate) fn assets_dir(&self) -> &Path {
@@ -228,7 +263,7 @@ impl NspeechEngine {
     }
 
     pub(crate) fn device(&self) -> &candle_core::Device {
-        &self.device
+        self.device.as_ref()
     }
 }
 
@@ -255,14 +290,107 @@ impl NspeechEngine {
         #[cfg(feature = "nspeech")]
         {
             init_rayon_pool(threads)?;
+            let assets = resolve_assets(models_dir, &REQUIRED_FILES)?;
+            Self::build(&assets, true, true, true)
+        }
+    }
 
-            let assets = resolve_assets(models_dir)?;
-            let device =
-                speech::parakeet::get_device().map_err(|e| EngineError::Model(e.to_string()))?;
+    /// Load whichever direction sets are installed under
+    /// `<models_dir>/nspeech/`, for the serve path: a missing STT set
+    /// (Moonshine files) degrades transcription to
+    /// [`EngineError::Unsupported`], a missing TTS set (Kokoro files
+    /// plus phonemizer dictionaries) does the same for synthesis, and
+    /// a missing Silero VAD pair disables only streaming STT. Absent
+    /// files degrade (with a stderr warning naming the first missing
+    /// file); a complete-but-corrupt set is a hard error, as is
+    /// having neither direction. [`NspeechEngine::load`] keeps the
+    /// old all-files-required semantics for bench/other callers.
+    pub fn load_partial(models_dir: &Path, threads: i32) -> Result<Self, EngineError> {
+        if threads <= 0 {
+            return Err(EngineError::Model(format!(
+                "threads must be positive, got {threads}"
+            )));
+        }
+        #[cfg(not(feature = "nspeech"))]
+        {
+            let _ = models_dir;
+            Err(EngineError::Model(
+                "nspeech engine requires the `nspeech` Cargo feature; \
+                 rebuild with `--features nspeech`"
+                    .into(),
+            ))
+        }
+        #[cfg(feature = "nspeech")]
+        {
+            let stt = match resolve_assets(models_dir, &STT_FILES) {
+                Ok(_) => true,
+                Err(err) => {
+                    eprintln!(
+                        "WARNING: nspeech STT ({err}); transcriptions will return 501 \
+                         until it is installed"
+                    );
+                    false
+                }
+            };
+            let tts = match resolve_assets(models_dir, &TTS_FILES) {
+                Ok(_) => true,
+                Err(err) => {
+                    eprintln!(
+                        "WARNING: nspeech TTS ({err}); speech synthesis will return 501 \
+                         until it is installed"
+                    );
+                    false
+                }
+            };
+            if !stt && !tts {
+                return Err(EngineError::Model(format!(
+                    "no nspeech models found under {}: run \
+                     `oris models download nspeech-moonshine nspeech-moonshine-config \
+                     nspeech-moonshine-tokenizer nspeech-kokoro nspeech-kokoro-config \
+                     nspeech-kokoro-voice-af-heart nspeech-us-gold nspeech-us-silver` \
+                     (or serve with `--auto`)",
+                    models_dir.display()
+                )));
+            }
+            let vad = resolve_assets(models_dir, &VAD_FILES).is_ok();
+            if stt && !vad {
+                eprintln!(
+                    "WARNING: nspeech Silero VAD assets not found under {}; \
+                     streaming STT will be unavailable (batch transcription \
+                     remains): `oris models download nspeech-silero-vad \
+                     nspeech-silero-vad-config`",
+                    models_dir.display()
+                );
+            }
+            init_rayon_pool(threads)?;
+            let assets = models_dir.join("nspeech");
+            Self::build(&assets, stt, tts, vad)
+        }
+    }
 
-            let moonshine = MoonshineModel::load_from_gguf_mmap(&assets, &device)
-                .map_err(|e| EngineError::Model(e.to_string()))?;
+    /// Load the requested halves from a resolved assets dir. The
+    /// caller resolved the file sets (and built the rayon pool), so
+    /// a failure here means present-but-corrupt files: hard error.
+    #[cfg(feature = "nspeech")]
+    fn build(
+        assets: &Path,
+        want_stt: bool,
+        want_tts: bool,
+        vad_present: bool,
+    ) -> Result<Self, EngineError> {
+        let device =
+            speech::parakeet::get_device().map_err(|e| EngineError::Model(e.to_string()))?;
 
+        let moonshine = if want_stt {
+            Some(Arc::new(
+                MoonshineModel::load_from_gguf_mmap(assets, &device)
+                    .map_err(|e| EngineError::Model(e.to_string()))?,
+            ))
+        } else {
+            None
+        };
+
+        let (kokoro, phonemizer) = if want_tts {
             let config_json = std::fs::read_to_string(assets.join("kokoro-config.json"))
                 .map_err(|e| EngineError::Model(e.to_string()))?;
             let config = KokoroConfig::from_json(&config_json)
@@ -277,16 +405,20 @@ impl NspeechEngine {
                 .map_err(|e| EngineError::Model(e.to_string()))?;
             let phonemizer = Phonemizer::new(&gold_json, &silver_json, &config.vocab)
                 .map_err(|e| EngineError::Model(e.to_string()))?;
+            (Some(kokoro), Some(phonemizer))
+        } else {
+            (None, None)
+        };
 
-            Ok(Self {
-                moonshine: Arc::new(moonshine),
-                kokoro,
-                phonemizer,
-                voice_path: assets.join("kokoro-af_heart.safetensors"),
-                assets_dir: assets,
-                device,
-            })
-        }
+        Ok(Self {
+            moonshine,
+            kokoro,
+            phonemizer,
+            voice_path: assets.join("kokoro-af_heart.safetensors"),
+            assets_dir: assets.to_path_buf(),
+            device: Some(device),
+            streaming_vad: vad_present,
+        })
     }
 }
 
@@ -296,16 +428,39 @@ impl Engine for NspeechEngine {
     }
 
     fn info(&self) -> EngineInfo {
+        #[cfg(feature = "nspeech")]
+        let (stt_rate, tts_rate, streaming, stt_available, tts_available) = (
+            if self.moonshine.is_some() {
+                16_000
+            } else {
+                0
+            },
+            if self.kokoro.is_some() {
+                Some(24_000)
+            } else {
+                None
+            },
+            self.moonshine.is_some() && self.streaming_vad,
+            self.moonshine.is_some(),
+            self.kokoro.is_some(),
+        );
+        #[cfg(not(feature = "nspeech"))]
+        let (stt_rate, tts_rate, streaming, stt_available, tts_available) =
+            (0, None, false, false, false);
         EngineInfo {
-            stt_sample_rate: 16_000,
-            tts_sample_rate: Some(24_000),
-            streaming_stt: true,
-            stt_available: true,
-            tts_available: true,
+            stt_sample_rate: stt_rate,
+            tts_sample_rate: tts_rate,
+            streaming_stt: streaming,
+            stt_available,
+            tts_available,
         }
     }
 
     fn voices(&self) -> Vec<VoiceInfo> {
+        #[cfg(feature = "nspeech")]
+        if self.kokoro.is_none() {
+            return Vec::new();
+        }
         vec![VoiceInfo {
             id: VOICE_AF_HEART.into(),
             name: VOICE_AF_HEART.into(),
@@ -327,13 +482,20 @@ impl Engine for NspeechEngine {
         }
         #[cfg(feature = "nspeech")]
         {
+            let (Some(moonshine), Some(device)) = (&self.moonshine, &self.device) else {
+                return Err(EngineError::Unsupported(
+                    "nspeech STT is not available: no STT model is loaded \
+                     (nspeech-moonshine); run `oris models download nspeech-moonshine \
+                     nspeech-moonshine-config nspeech-moonshine-tokenizer` and restart"
+                        .into(),
+                ));
+            };
             if audio.samples.is_empty() {
                 return Err(EngineError::InvalidAudio("empty audio".into()));
             }
             let start = Instant::now();
-            let text = self
-                .moonshine
-                .transcribe(&audio.samples, &self.device)
+            let text = moonshine
+                .transcribe(&audio.samples, device)
                 .map_err(|e| EngineError::Inference(e.to_string()))?;
             // Batch `MoonshineModel::transcribe` returns bare text:
             // no word/segment timestamps exist on this path, so both
@@ -363,6 +525,17 @@ impl Engine for NspeechEngine {
         }
         #[cfg(feature = "nspeech")]
         {
+            let (Some(kokoro), Some(phonemizer), Some(device)) =
+                (&self.kokoro, &self.phonemizer, &self.device)
+            else {
+                return Err(EngineError::Unsupported(
+                    "nspeech TTS is not available: no TTS model is loaded \
+                     (nspeech-kokoro); run `oris models download nspeech-kokoro \
+                     nspeech-kokoro-config nspeech-kokoro-voice-af-heart nspeech-us-gold \
+                     nspeech-us-silver` and restart"
+                        .into(),
+                ));
+            };
             check_voice(voice)?;
             if text.trim().is_empty() {
                 return Err(EngineError::Inference("empty text".into()));
@@ -373,16 +546,15 @@ impl Engine for NspeechEngine {
                     opts.speed
                 )));
             }
-            let tokens = self.phonemizer.phonemize(text);
+            let tokens = phonemizer.phonemize(text);
             if tokens.is_empty() {
                 return Err(EngineError::Inference(
                     "no valid tokens produced from text".into(),
                 ));
             }
-            let style = KokoroModel::load_voice(&self.voice_path, tokens.len() + 2, &self.device)
+            let style = KokoroModel::load_voice(&self.voice_path, tokens.len() + 2, device)
                 .map_err(|e| EngineError::Inference(e.to_string()))?;
-            let samples = self
-                .kokoro
+            let samples = kokoro
                 .synthesize(&tokens, &style, opts.speed)
                 .map_err(|e| EngineError::Inference(e.to_string()))?;
             if samples.is_empty() {
@@ -399,6 +571,26 @@ impl Engine for NspeechEngine {
         &self,
         opts: &StreamSttOpts,
     ) -> Result<Box<dyn StreamingSttSession>, EngineError> {
+        #[cfg(feature = "nspeech")]
+        {
+            if self.moonshine.is_none() {
+                return Err(EngineError::Unsupported(
+                    "nspeech streaming STT is not available: no STT model is loaded \
+                     (nspeech-moonshine); run `oris models download nspeech-moonshine \
+                     nspeech-moonshine-config nspeech-moonshine-tokenizer` and restart"
+                        .into(),
+                ));
+            }
+            if !self.streaming_vad {
+                return Err(EngineError::Unsupported(
+                    "nspeech streaming STT is not available: the Silero VAD assets are \
+                     missing (vad16_q8_0.gguf, vad16.config.json.zst); run \
+                     `oris models download nspeech-silero-vad nspeech-silero-vad-config` \
+                     and restart (batch transcription remains available)"
+                        .into(),
+                ));
+            }
+        }
         crate::stream::start_stt_stream(self, opts)
     }
 }
