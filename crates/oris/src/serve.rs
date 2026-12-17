@@ -28,8 +28,8 @@ use axum::{
 use clap::{Args, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use oris_core::{
-    Audio16kMono, Engine, EngineError, StreamEvent, StreamSttOpts, StreamingSttSession, SynthOpts,
-    TranscribeOpts, models, split_sentences,
+    Audio16kMono, Engine, EngineError, StreamEvent, StreamSttOpts, SynthOpts, TranscribeOpts,
+    models, split_sentences,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -849,13 +849,13 @@ fn parse_stream_config(frame: &Value) -> Result<StreamSttOpts, StreamOutbound> {
     };
     let mut opts = StreamSttOpts::default();
 
-    if let Some(rate) = frame.get("sample_rate") {
-        if rate.as_u64() != Some(16_000) {
-            return Err(bad(
-                "bad_sample_rate",
-                format!("expected sample_rate 16000, got {rate}"),
-            ));
-        }
+    if let Some(rate) = frame.get("sample_rate")
+        && rate.as_u64() != Some(16_000)
+    {
+        return Err(bad(
+            "bad_sample_rate",
+            format!("expected sample_rate 16000, got {rate}"),
+        ));
     }
     if let Some(encoding) = frame.get("encoding")
         && encoding.as_str() != Some("pcm_s16le")
@@ -1132,7 +1132,9 @@ async fn run_stream_read_task(
                         }
                         audio_started = true;
                         let samples: Vec<f32> = bytes
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0)
                             .collect();
                         if !samples.is_empty()
@@ -1506,7 +1508,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use oris_core::{EngineInfo, SynthAudio, Transcript, VoiceInfo};
+    use oris_core::{EngineInfo, StreamingSttSession, SynthAudio, Transcript, VoiceInfo};
     use tower::ServiceExt;
 
     /// Fixed stub: transcribe echoes a fixed text (plus the language
