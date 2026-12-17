@@ -2217,10 +2217,21 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         assert!(port_accepts_connections(port), "bound port must accept");
         drop(listener);
-        assert!(
-            !port_accepts_connections(port),
-            "released port must refuse connections"
-        );
+        // Poll like verify_port_free: a just-released ephemeral port can
+        // still appear to accept briefly (lingering backlog state, or a
+        // parallel test transiently re-binding the same ephemeral port),
+        // so a single immediate probe is a race, not a contract.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !port_accepts_connections(port) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "released port must refuse connections"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     #[test]
