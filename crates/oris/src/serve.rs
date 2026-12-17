@@ -73,42 +73,44 @@ pub enum EngineArg {
     Nspeech,
 }
 
-/// `oris serve` flags. The models directory is the global `--models-dir`
-/// on `Cli` (see `run`): precedence CLI flag > env `ORIS_MODELS_DIR` >
-/// default `./models`.
+/// `oris serve` flags. Every field is optional at parse time; the
+/// effective value comes from [`resolve_serve_config`] with
+/// precedence CLI flag > environment variable > `oris.yaml` config
+/// file > built-in default. The models directory follows the same
+/// order via the global `--models-dir` on `Cli`.
 #[derive(Debug, Args)]
 pub struct ServeArgs {
+    /// Path to an `oris.yaml` config file (env ORIS_CONFIG; otherwise
+    /// ./oris.yaml, then $XDG_CONFIG_HOME/oris/oris.yaml, then
+    /// ~/.config/oris/oris.yaml are searched).
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
     /// Inference backend.
-    #[cfg_attr(
-        feature = "nspeech",
-        arg(long, value_enum, default_value_t = EngineArg::Sherpa)
-    )]
+    #[cfg_attr(feature = "nspeech", arg(long, value_enum))]
     #[cfg_attr(
         not(feature = "nspeech"),
         arg(
             long,
             value_enum,
-            default_value_t = EngineArg::Sherpa,
             help = "Inference backend. (nspeech requires a build with --features nspeech)"
         )
     )]
-    pub engine: EngineArg,
+    pub engine: Option<EngineArg>,
     /// Address to bind. Loopback by default; non-loopback warns (no auth).
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
+    #[arg(long)]
+    pub host: Option<String>,
     /// TCP port to listen on (1-65535).
-    #[arg(
-        long,
-        default_value_t = 18080,
-        value_parser = clap::value_parser!(u16).range(1..=65535)
-    )]
-    pub port: u16,
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65535))]
+    pub port: Option<u16>,
     /// Engine thread count (positive).
-    #[arg(long, default_value_t = 4)]
-    pub threads: u32,
+    #[arg(long)]
+    pub threads: Option<u32>,
     /// Default TTS voice when a speech request omits `voice`.
     #[arg(long)]
     pub voice: Option<String>,
+    /// Auto-download missing models on startup (env ORIS_AUTO).
+    #[arg(long, value_name = "BOOL")]
+    pub auto: Option<bool>,
     /// Custom STT model selection (not supported in v0.1.0; oris always loads the registry models from --models-dir).
     #[arg(long)]
     pub stt_model: Option<String>,
@@ -1387,9 +1389,6 @@ fn load_engine(
 /// before binding and the ready flag is set only after a successful
 /// load.
 pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), String> {
-    if args.threads == 0 {
-        return Err("--threads must be positive, got 0".to_string());
-    }
     if args.max_stream_sessions == 0 {
         return Err("--max-stream-sessions must be positive, got 0".to_string());
     }
@@ -1403,31 +1402,60 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
                 .to_string(),
         );
     }
+    let env = crate::config::EnvConfig::from_env();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let config_path = crate::config::discover_config_path(
+        args.config.as_deref(),
+        env.config.as_deref(),
+        std::path::Path::new("."),
+        xdg.as_deref(),
+        home.as_deref(),
+    )?;
+    let file = match &config_path {
+        Some(path) => {
+            eprintln!("oris serve: using config file {}", path.display());
+            crate::config::load_config_file(path)?
+        }
+        None => crate::config::FileConfig::default(),
+    };
+    let resolved = resolve_serve_config(&args, models_dir, &env, &file)?;
+    let models_dir = resolved.models_dir.clone();
+
     #[cfg(not(feature = "nspeech"))]
-    if args.engine == EngineArg::Nspeech {
+    if resolved.engine == EngineArg::Nspeech {
         return Err("engine `nspeech` is not available in this build (501); \
              rebuild with `--features nspeech` \
              (`cargo build --release --features nspeech`)"
             .to_string());
     }
-    let models_dir = resolve_models_dir(models_dir);
+    if resolved.auto {
+        eprintln!(
+            "oris serve: WARNING: `auto` (auto-download models) is not \
+             available in this build; ignoring it"
+        );
+    }
 
-    if !is_loopback_host(&args.host) {
+    if !is_loopback_host(&resolved.host) {
         eprintln!(
             "WARNING: binding {}:{} (non-loopback): the server has no \
              authentication in v0.1.0; anyone who can reach it can use it",
-            args.host, args.port
+            resolved.host, resolved.port
         );
     }
 
     eprintln!(
         "oris serve: loading {:?} engine from {} ({} thread(s))...",
-        args.engine,
+        resolved.engine,
         models_dir.display(),
-        args.threads
+        resolved.threads
     );
-    let engine_kind = args.engine;
-    let thread_count = args.threads;
+    let engine_kind = resolved.engine;
+    let thread_count = resolved.threads;
     let models_dir_path = models_dir.clone();
     let engine =
         tokio::task::spawn_blocking(move || load_engine(engine_kind, thread_count, &models_dir))
@@ -1436,14 +1464,14 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
 
     let ready = Arc::new(AtomicBool::new(false));
     let mut state = AppState::new(engine, Arc::clone(&ready));
-    state.default_voice = args.voice.clone();
+    state.default_voice = resolved.voice.clone();
     state.models_dir = models_dir_path;
     state.stream_sessions = Arc::new(tokio::sync::Semaphore::new(args.max_stream_sessions));
     state.max_stream_sessions = args.max_stream_sessions;
     state.stream_max_seconds = args.stream_max_seconds;
     ready.store(true, Ordering::SeqCst);
 
-    let addr = format!("{}:{}", args.host, args.port);
+    let addr = format!("{}:{}", resolved.host, resolved.port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("binding {addr}: {e}"))?;
@@ -1465,16 +1493,112 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     }
 }
 
-/// Resolve the models directory: CLI flag > `ORIS_MODELS_DIR` (an empty
-/// value counts as unset) > `./models`.
-fn resolve_models_dir(explicit: Option<PathBuf>) -> PathBuf {
-    resolve_models_dir_from(explicit, std::env::var_os("ORIS_MODELS_DIR"))
+/// Effective `oris serve` settings after applying flag > env > file >
+/// default precedence to every key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedServeConfig {
+    pub engine: EngineArg,
+    pub host: String,
+    pub port: u16,
+    pub threads: u32,
+    pub models_dir: PathBuf,
+    pub voice: Option<String>,
+    pub auto: bool,
 }
 
-fn resolve_models_dir_from(explicit: Option<PathBuf>, env: Option<std::ffi::OsString>) -> PathBuf {
-    explicit
-        .or_else(|| env.filter(|v| !v.is_empty()).map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("./models"))
+fn parse_engine_name(value: &str, source: &str) -> Result<EngineArg, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "sherpa" => Ok(EngineArg::Sherpa),
+        "nspeech" => Ok(EngineArg::Nspeech),
+        other => Err(format!(
+            "{source}: unknown engine `{other}` (expected `sherpa` or `nspeech`)"
+        )),
+    }
+}
+
+fn parse_bool_value(value: &str, source: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "{source}: invalid boolean `{other}` (expected true/false)"
+        )),
+    }
+}
+
+/// Apply precedence flag > env > `oris.yaml` file > built-in default
+/// for every serve key. `models_dir_flag` is the global `--models-dir`.
+pub fn resolve_serve_config(
+    args: &ServeArgs,
+    models_dir_flag: Option<PathBuf>,
+    env: &crate::config::EnvConfig,
+    file: &crate::config::FileConfig,
+) -> Result<ResolvedServeConfig, String> {
+    let engine = match (args.engine, &env.engine, &file.engine) {
+        (Some(v), _, _) => v,
+        (None, Some(v), _) => parse_engine_name(v, "ORIS_ENGINE")?,
+        (None, None, Some(v)) => parse_engine_name(v, "config `engine`")?,
+        (None, None, None) => EngineArg::Sherpa,
+    };
+    let host = match (&args.host, &env.host, &file.host) {
+        (Some(v), _, _) => v.clone(),
+        (None, Some(v), _) => v.clone(),
+        (None, None, Some(v)) => v.clone(),
+        (None, None, None) => "127.0.0.1".to_string(),
+    };
+    if host.trim().is_empty() {
+        return Err("host must not be empty".to_string());
+    }
+    let port = match (args.port, &env.port, file.port) {
+        (Some(v), _, _) => v,
+        (None, Some(v), _) => v
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("ORIS_PORT: invalid port `{v}` (expected 1-65535)"))?,
+        (None, None, Some(v)) => v,
+        (None, None, None) => 18080,
+    };
+    if port == 0 {
+        return Err("port must be in 1..=65535, got 0".to_string());
+    }
+    let threads = match (args.threads, &env.threads, file.threads) {
+        (Some(v), _, _) => v,
+        (None, Some(v), _) => v
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("ORIS_THREADS: invalid thread count `{v}`"))?,
+        (None, None, Some(v)) => v,
+        (None, None, None) => 4,
+    };
+    if threads == 0 {
+        return Err("threads must be positive, got 0".to_string());
+    }
+    let models_dir = match (models_dir_flag, &env.models_dir, &file.models_dir) {
+        (Some(v), _, _) => v,
+        (None, Some(v), _) => v.clone(),
+        (None, None, Some(v)) => v.clone(),
+        (None, None, None) => PathBuf::from("./models"),
+    };
+    let voice = args
+        .voice
+        .clone()
+        .or_else(|| env.voice.clone())
+        .or_else(|| file.voice.clone());
+    let auto = match (args.auto, &env.auto, file.auto) {
+        (Some(v), _, _) => v,
+        (None, Some(v), _) => parse_bool_value(v, "ORIS_AUTO")?,
+        (None, None, Some(v)) => v,
+        (None, None, None) => false,
+    };
+    Ok(ResolvedServeConfig {
+        engine,
+        host,
+        port,
+        threads,
+        models_dir,
+        voice,
+        auto,
+    })
 }
 
 /// Resolve on Ctrl-C, and on SIGTERM where the platform has it.
@@ -1921,23 +2045,198 @@ mod tests {
         }
     }
 
+    fn blank_args() -> ServeArgs {
+        ServeArgs {
+            config: None,
+            engine: None,
+            host: None,
+            port: None,
+            threads: None,
+            voice: None,
+            auto: None,
+            stt_model: None,
+            tts_model: None,
+            max_stream_sessions: DEFAULT_MAX_STREAM_SESSIONS,
+            stream_max_seconds: DEFAULT_STREAM_MAX_SECONDS,
+        }
+    }
+
+    fn full_env() -> crate::config::EnvConfig {
+        crate::config::EnvConfig {
+            engine: Some("nspeech".into()),
+            threads: Some("7".into()),
+            host: Some("192.0.2.10".into()),
+            port: Some("17001".into()),
+            models_dir: Some(PathBuf::from("/env/models")),
+            voice: Some("env-voice".into()),
+            auto: Some("true".into()),
+            ..Default::default()
+        }
+    }
+
+    fn full_file() -> crate::config::FileConfig {
+        crate::config::parse_config_str(
+            "engine: sherpa\nthreads: 9\nhost: 192.0.2.20\nport: 17002\n\
+             models_dir: /file/models\nvoice: file-voice\nauto: false\n",
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn models_dir_empty_env_is_unset() {
-        assert_eq!(
-            resolve_models_dir_from(None, Some(std::ffi::OsString::new())),
-            PathBuf::from("./models")
-        );
-        assert_eq!(
-            resolve_models_dir_from(None, Some(std::ffi::OsString::from("/env"))),
-            PathBuf::from("/env")
-        );
-        assert_eq!(
-            resolve_models_dir_from(
-                Some(PathBuf::from("/flag")),
-                Some(std::ffi::OsString::new())
+    fn resolve_defaults() {
+        let r = resolve_serve_config(
+            &blank_args(),
+            None,
+            &crate::config::EnvConfig::default(),
+            &crate::config::FileConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(r.engine, EngineArg::Sherpa);
+        assert_eq!(r.host, "127.0.0.1");
+        assert_eq!(r.port, 18080);
+        assert_eq!(r.threads, 4);
+        assert_eq!(r.models_dir, PathBuf::from("./models"));
+        assert_eq!(r.voice, None);
+        assert!(!r.auto);
+    }
+
+    #[test]
+    fn resolve_file_beats_defaults() {
+        let r = resolve_serve_config(
+            &blank_args(),
+            None,
+            &crate::config::EnvConfig::default(),
+            &full_file(),
+        )
+        .unwrap();
+        assert_eq!(r.engine, EngineArg::Sherpa);
+        assert_eq!(r.threads, 9);
+        assert_eq!(r.host, "192.0.2.20");
+        assert_eq!(r.port, 17002);
+        assert_eq!(r.models_dir, PathBuf::from("/file/models"));
+        assert_eq!(r.voice.as_deref(), Some("file-voice"));
+        assert!(!r.auto);
+    }
+
+    #[test]
+    fn resolve_env_beats_file() {
+        let r = resolve_serve_config(&blank_args(), None, &full_env(), &full_file()).unwrap();
+        assert_eq!(r.engine, EngineArg::Nspeech);
+        assert_eq!(r.threads, 7);
+        assert_eq!(r.host, "192.0.2.10");
+        assert_eq!(r.port, 17001);
+        assert_eq!(r.models_dir, PathBuf::from("/env/models"));
+        assert_eq!(r.voice.as_deref(), Some("env-voice"));
+        assert!(r.auto);
+    }
+
+    #[test]
+    fn resolve_flag_beats_env_and_file() {
+        let mut args = blank_args();
+        args.engine = Some(EngineArg::Sherpa);
+        args.threads = Some(3);
+        args.host = Some("127.0.0.1".into());
+        args.port = Some(18099);
+        args.voice = Some("flag-voice".into());
+        args.auto = Some(false);
+        let r = resolve_serve_config(
+            &args,
+            Some(PathBuf::from("/flag/models")),
+            &full_env(),
+            &full_file(),
+        )
+        .unwrap();
+        assert_eq!(r.engine, EngineArg::Sherpa);
+        assert_eq!(r.threads, 3);
+        assert_eq!(r.host, "127.0.0.1");
+        assert_eq!(r.port, 18099);
+        assert_eq!(r.models_dir, PathBuf::from("/flag/models"));
+        assert_eq!(r.voice.as_deref(), Some("flag-voice"));
+        assert!(!r.auto);
+    }
+
+    #[test]
+    fn resolve_per_key_mixed_sources() {
+        let mut args = blank_args();
+        args.port = Some(18099);
+        let env = crate::config::EnvConfig {
+            host: Some("192.0.2.10".into()),
+            ..Default::default()
+        };
+        let file = crate::config::FileConfig {
+            voice: Some("file-voice".into()),
+            threads: Some(9),
+            ..Default::default()
+        };
+        let r = resolve_serve_config(&args, None, &env, &file).unwrap();
+        assert_eq!(r.port, 18099);
+        assert_eq!(r.host, "192.0.2.10");
+        assert_eq!(r.voice.as_deref(), Some("file-voice"));
+        assert_eq!(r.threads, 9);
+        assert_eq!(r.engine, EngineArg::Sherpa);
+        assert_eq!(r.models_dir, PathBuf::from("./models"));
+        assert!(!r.auto);
+    }
+
+    #[test]
+    fn resolve_rejects_bad_env_and_file_values() {
+        let blank = blank_args();
+        for (env, needle) in [
+            (
+                crate::config::EnvConfig {
+                    port: Some("abc".into()),
+                    ..Default::default()
+                },
+                "ORIS_PORT",
             ),
-            PathBuf::from("/flag")
-        );
+            (
+                crate::config::EnvConfig {
+                    port: Some("0".into()),
+                    ..Default::default()
+                },
+                "1..=65535",
+            ),
+            (
+                crate::config::EnvConfig {
+                    port: Some("70000".into()),
+                    ..Default::default()
+                },
+                "ORIS_PORT",
+            ),
+            (
+                crate::config::EnvConfig {
+                    threads: Some("x".into()),
+                    ..Default::default()
+                },
+                "ORIS_THREADS",
+            ),
+            (
+                crate::config::EnvConfig {
+                    engine: Some("bogus".into()),
+                    ..Default::default()
+                },
+                "ORIS_ENGINE",
+            ),
+            (
+                crate::config::EnvConfig {
+                    auto: Some("maybe".into()),
+                    ..Default::default()
+                },
+                "ORIS_AUTO",
+            ),
+        ] {
+            let err = resolve_serve_config(&blank, None, &env, &Default::default()).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+        }
+        let bad_file = crate::config::parse_config_str("engine: bogus\n").unwrap();
+        let err = resolve_serve_config(&blank, None, &Default::default(), &bad_file).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+        let zero_file = crate::config::parse_config_str("threads: 0\n").unwrap();
+        let err = resolve_serve_config(&blank, None, &Default::default(), &zero_file).unwrap_err();
+        assert!(err.contains("positive"), "{err}");
+        let zero_port = crate::config::parse_config_str("port: 0\n").unwrap();
+        let err = resolve_serve_config(&blank, None, &Default::default(), &zero_port).unwrap_err();
+        assert!(err.contains("1..=65535"), "{err}");
     }
 
     fn speech_request(payload: Value) -> Request<Body> {

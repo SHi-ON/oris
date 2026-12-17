@@ -1,0 +1,11 @@
+# Copy to oris.yaml (./oris.yaml is searched first) or point
+# --config / $ORIS_CONFIG at it. Every key is optional; unknown keys
+# are ignored. Precedence per key: CLI flag > env var > this file >
+# built-in default.
+engine: sherpa        # sherpa | nspeech (env ORIS_ENGINE)
+threads: 4            # env ORIS_THREADS
+host: 127.0.0.1       # env ORIS_HOST
+port: 18080           # env ORIS_PORT
+models_dir: ./models  # env ORIS_MODELS_DIR, flag --models-dir
+voice:                # default TTS voice, flag --voice / env ORIS_VOICE
+auto: false           # auto-download models on startup, env ORIS_AUTO

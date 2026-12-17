@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{CommandFactory, Parser, Subcommand};
 
 mod bench;
+mod config;
 mod models;
 mod serve;
 
