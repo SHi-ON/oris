@@ -172,6 +172,35 @@ pub static REGISTRY: &[ModelInfo] = &[
         ],
     },
     ModelInfo {
+        name: "sherpa-streaming-zipformer-en-2023-06-26",
+        kind: ModelKind::Stt,
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2",
+        sha256: "639e25b578e9e997131402199419c13a941f8e4e198e2da1ce57dbf5cf401282",
+        bytes: 310_414_022,
+        files: &[
+            ModelFile {
+                path: "sherpa-onnx-streaming-zipformer-en-2023-06-26/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                bytes: 70_108_816,
+                sha256: "5022b2eca5b19d1bc104fcf33e26bc32604b7df553cd2e1f62e31dc7b05e9c87",
+            },
+            ModelFile {
+                path: "sherpa-onnx-streaming-zipformer-en-2023-06-26/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                bytes: 540_688,
+                sha256: "780c63ee94c7cfa314211172e5d09b406c0da2beab5c40ea2f54cc95670b76a5",
+            },
+            ModelFile {
+                path: "sherpa-onnx-streaming-zipformer-en-2023-06-26/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                bytes: 259_416,
+                sha256: "abd5e30f3f16fc510605c6029dba33f10e4386bd75c5bdc30cf94076864db10d",
+            },
+            ModelFile {
+                path: "sherpa-onnx-streaming-zipformer-en-2023-06-26/tokens.txt",
+                bytes: 5_048,
+                sha256: "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
+            },
+        ],
+    },
+    ModelInfo {
         name: "sherpa-kokoro-int8-en",
         kind: ModelKind::Tts,
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2",
@@ -753,6 +782,7 @@ mod tests {
         for name in [
             "sherpa-whisper-tiny-en",
             "sherpa-streaming-zipformer-en-20M-2023-02-17",
+            "sherpa-streaming-zipformer-en-2023-06-26",
             "sherpa-kokoro-int8-en",
             "sherpa-lexicon-en-us",
             "sherpa-silero-vad-v5",
