@@ -1,0 +1,68 @@
+# Oris speech server as a systemd user service.
+#
+# Draft example. Install steps, hardening notes, and open questions:
+# see README-systemd.md alongside this file. Adjust ExecStart (binary
+# path, models directory) before enabling.
+
+[Unit]
+Description=Oris speech server (oris serve)
+# Avoid a tight crash loop on a bad binary or missing models.
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Default binary location for a user install. Copy or symlink the
+# release binary here (see README-systemd.md), or edit this path.
+ExecStart=%h/.local/bin/oris serve --engine sherpa --host 127.0.0.1 --port 18080 --models-dir %h/oris-models
+# Alternative to the --models-dir flag above: drop the flag from
+# ExecStart and uncomment the environment line below. The CLI flag
+# takes precedence over ORIS_MODELS_DIR, so keeping both set to the
+# same directory is harmless but redundant.
+#Environment=ORIS_MODELS_DIR=%h/oris-models
+WorkingDirectory=%h
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+SyslogIdentifier=oris
+StandardOutput=journal
+StandardError=journal
+
+# --- Hardening ------------------------------------------------------
+# Private /tmp and /dev so the service cannot see or pollute the
+# caller's temporary files or devices.
+PrivateTmp=true
+PrivateDevices=true
+# Read-only system tree. ProtectSystem=strict mounts the whole
+# filesystem hierarchy read-only (except API filesystems such as
+# /dev, /proc, /sys), so the only writable paths are the ones named
+# explicitly below.
+ProtectSystem=strict
+# Home is readable (models live there) but not writable except for
+# the models directory, which the engine may use as a cache and
+# `oris models download` writes to.
+ProtectHome=read-only
+ReadWritePaths=%h/oris-models
+# Kernel and control-group state is not the service's to change.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# No privilege escalation from the service, and no Linux
+# capabilities at all (binding port 18080 needs none).
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+# Speech models run at roughly 1-2G RSS. MemoryMax=8G leaves ample
+# headroom for model load plus concurrent requests while stopping
+# a runaway process from taking the whole host. Lower it if the
+# host is small or other services share the machine.
+MemoryMax=8G
+# The default user-soft limit (often 1024) is enough for this
+# server, but concurrent uploads and engine threads are happier
+# with more. 65536 is a ceiling, not an allocation.
+LimitNOFILE=65536
+UMask=0077
+
+[Install]
+WantedBy=default.target
