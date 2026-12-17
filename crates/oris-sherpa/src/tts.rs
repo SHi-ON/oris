@@ -490,4 +490,49 @@ mod tests {
             out.display()
         );
     }
+
+    /// Chunked-synthesis smoke, same env gate: the voxline plus a
+    /// decimal/abbreviation sentence through
+    /// [`Engine::synthesize_chunked`]. Asserts the splitter yields
+    /// two chunks and the concatenation is sane-duration, mostly
+    /// nonzero 24 kHz audio. No bit-equality with one-shot output is
+    /// asserted: sherpa output is not bit-deterministic and
+    /// per-chunk calls reset prosody at boundaries.
+    #[test]
+    #[ignore = "needs Kokoro models; set ORIS_SMOKE_TTS_MODELS_DIR"]
+    fn smoke_synthesize_chunked_voxline() {
+        let models_dir = std::env::var("ORIS_SMOKE_TTS_MODELS_DIR")
+            .or_else(|_| std::env::var("ORIS_MODELS_DIR"));
+        let Ok(models_dir) = models_dir else {
+            eprintln!("skipping smoke: ORIS_SMOKE_TTS_MODELS_DIR not set");
+            return;
+        };
+        let tts = SherpaTts::load(Path::new(&models_dir), 4).expect("load Kokoro");
+        let text = "The quick brown fox jumps over the lazy dog. \
+                    Dr. Smith paid 3.50 dollars for it.";
+        let chunks = tts
+            .synthesize_chunked(text, "af_bella", &SynthOpts { speed: 1.0 })
+            .expect("chunked synthesize");
+        assert_eq!(chunks.len(), 2, "expected one chunk per sentence");
+        assert!(chunks.iter().all(|c| c.sample_rate == 24_000));
+        let total: usize = chunks.iter().map(|c| c.samples.len()).sum();
+        let nonzero: usize = chunks
+            .iter()
+            .flat_map(|c| c.samples.iter())
+            .filter(|s| **s != 0.0)
+            .count();
+        let duration_s = total as f64 / 24_000.0;
+        eprintln!(
+            "SMOKE_TTS_CHUNKED chunks={} samples={total} duration_s={duration_s:.3} nonzero={nonzero}",
+            chunks.len()
+        );
+        assert!(
+            (2.0..=10.0).contains(&duration_s),
+            "duration {duration_s:.3}s outside expected 2.0..=10.0s"
+        );
+        assert!(
+            nonzero * 2 > total,
+            "expected mostly nonzero samples, got {nonzero}/{total}"
+        );
+    }
 }

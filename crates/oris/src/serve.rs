@@ -15,13 +15,16 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use clap::{Args, ValueEnum};
-use oris_core::{Audio16kMono, Engine, EngineError, SynthOpts, TranscribeOpts, models};
+use oris_core::{
+    Audio16kMono, Engine, EngineError, SynthOpts, TranscribeOpts, models, split_sentences,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -463,6 +466,16 @@ struct SpeechRequest {
     voice: Option<String>,
     response_format: Option<String>,
     speed: Option<f32>,
+    #[serde(default)]
+    stream: Option<bool>,
+}
+
+fn pcm_bytes(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        bytes.extend_from_slice(&to_i16(s).to_le_bytes());
+    }
+    bytes
 }
 
 fn to_i16(sample: f32) -> i16 {
@@ -528,19 +541,31 @@ async fn speech(
             "unsupported response_format `{format}`: expected `wav` or `pcm`"
         )));
     }
+    let stream = req.stream.unwrap_or(false);
+    if stream && req.response_format.as_deref() != Some("pcm") {
+        return Err(ApiError::bad_request(format!(
+            "`stream: true` requires `response_format: \"pcm\"`, got `{format}`: \
+             a WAV header cannot be written before the total length is known"
+        )));
+    }
     let speed = req.speed.unwrap_or(1.0);
     if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
         return Err(ApiError::bad_request(format!(
             "speed must be between 0.25 and 4.0, got {speed}"
         )));
     }
-    let _permit = acquire_engine_permit(&state)?;
+    let permit = acquire_engine_permit(&state)?;
     let voice = req
         .voice
         .clone()
         .or_else(|| state.default_voice.clone())
         .or_else(|| state.engine.voices().first().map(|v| v.id.clone()))
         .unwrap_or_default();
+
+    if stream {
+        return speech_stream(state.engine.clone(), req.input, voice, speed, permit).await;
+    }
+    let _permit = permit;
 
     let engine = state.engine.clone();
     let input = req.input;
@@ -552,10 +577,7 @@ async fn speech(
     .map_err(ApiError::from)?;
 
     if format == "pcm" {
-        let mut bytes = Vec::with_capacity(audio.samples.len() * 2);
-        for &s in &audio.samples {
-            bytes.extend_from_slice(&to_i16(s).to_le_bytes());
-        }
+        let bytes = pcm_bytes(&audio.samples);
         Ok(([(header::CONTENT_TYPE, "audio/L16")], bytes).into_response())
     } else {
         let samples = audio.samples;
@@ -566,6 +588,87 @@ async fn speech(
         let bytes = encoded?;
         Ok(([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response())
     }
+}
+
+/// Streaming speech (`"stream": true`, PCM only): synthesize the
+/// first sentence before returning the response so a first-chunk
+/// failure is a normal JSON error, then feed the remaining sentence
+/// chunks from one blocking producer task into a bounded channel
+/// drained as a chunked body. A later-chunk failure drops the sender
+/// after logging, truncating the body -- the accepted cost of HTTP
+/// streaming (design sections 4.1/4.2/12.2). The engine permit rides
+/// in the body stream so it is held for the stream's lifetime.
+async fn speech_stream(
+    engine: Arc<dyn Engine>,
+    input: String,
+    voice: String,
+    speed: f32,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
+    let chunks = split_sentences(&input);
+    let (first_text, rest) = chunks
+        .split_first()
+        .expect("non-empty input always yields a sentence");
+    let first_engine = engine.clone();
+    let first_voice = voice.clone();
+    let first_chunk = first_text.to_string();
+    let first_audio = tokio::task::spawn_blocking(move || {
+        first_engine.synthesize(&first_chunk, &first_voice, &SynthOpts { speed })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("synthesis task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    let first_rate = first_audio.sample_rate;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    tx.send(pcm_bytes(&first_audio.samples))
+        .await
+        .map_err(|_| ApiError::internal("streaming speech channel closed"))?;
+
+    let rest: Vec<String> = rest.to_vec();
+    if !rest.is_empty() {
+        let producer_engine = engine.clone();
+        let producer_voice = voice.clone();
+        tokio::task::spawn_blocking(move || {
+            for chunk in &rest {
+                let audio = match producer_engine.synthesize(
+                    chunk,
+                    &producer_voice,
+                    &SynthOpts { speed },
+                ) {
+                    Ok(audio) => audio,
+                    Err(e) => {
+                        eprintln!(
+                            "oris serve: streaming speech chunk failed, aborting stream: {e}"
+                        );
+                        return;
+                    }
+                };
+                if audio.sample_rate != first_rate {
+                    eprintln!(
+                        "oris serve: streaming speech sample rate changed \
+                         ({first_rate} Hz then {} Hz), aborting stream",
+                        audio.sample_rate
+                    );
+                    return;
+                }
+                if tx.blocking_send(pcm_bytes(&audio.samples)).is_err() {
+                    return; // client disconnected
+                }
+            }
+        });
+    }
+
+    let stream = futures_util::stream::unfold((rx, permit), |(mut rx, permit)| async move {
+        rx.recv()
+            .await
+            .map(|bytes| (Ok::<Vec<u8>, std::convert::Infallible>(bytes), (rx, permit)))
+    });
+    Ok((
+        [(header::CONTENT_TYPE, "audio/L16")],
+        Body::from_stream(stream),
+    )
+        .into_response())
 }
 
 /// Build the HTTP router. The 50 MiB body limit applies to every route;
@@ -1218,6 +1321,63 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "audio/L16");
         assert_eq!(body.len(), 2_400 * 2);
+    }
+
+    #[tokio::test]
+    async fn speech_stream_pcm_concatenates_sentence_chunks() {
+        // Stub synthesizes 2,400 samples per call regardless of text,
+        // so three sentence chunks concatenate to 3 frames of PCM.
+        let (status, headers, body) = send(
+            router(true),
+            speech_request(json!({
+                "input": "One sentence is here now. Two sentence is here now. Three sentence is here.",
+                "voice": "voice-a",
+                "response_format": "pcm",
+                "stream": true,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "audio/L16");
+        assert!(
+            !headers.contains_key(header::CONTENT_LENGTH),
+            "streaming body must not carry a length: {headers:?}"
+        );
+        assert_eq!(body.len(), 3 * 2_400 * 2);
+    }
+
+    #[tokio::test]
+    async fn speech_stream_requires_pcm() {
+        for payload in [
+            json!({"input": "hello there friend", "voice": "voice-a", "stream": true}),
+            json!({"input": "hello there friend", "voice": "voice-a", "stream": true, "response_format": "wav"}),
+        ] {
+            let (status, _, body) = send(router(true), speech_request(payload)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.contains("pcm"), "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_stream_unknown_voice_is_json_not_audio() {
+        // First-chunk preflight: the failure must surface as JSON 404,
+        // never as a truncated audio body.
+        let (status, headers, body) = send(
+            router(true),
+            speech_request(json!({
+                "input": "One sentence is here now. Two sentence is here now.",
+                "voice": "nope",
+                "response_format": "pcm",
+                "stream": true,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "unknown_voice", "{v}");
     }
 
     #[tokio::test]

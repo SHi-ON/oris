@@ -25,6 +25,7 @@ nspeech = ["dep:oris-nspeech", "oris-nspeech/nspeech"]
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
+futures-util = "0.3"
 clap.workspace = true
 hound = "3"
 oris-core.workspace = true

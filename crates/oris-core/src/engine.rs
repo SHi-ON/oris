@@ -150,6 +150,43 @@ pub trait Engine: Send + Sync {
         opts: &SynthOpts,
     ) -> Result<SynthAudio, EngineError>;
 
+    /// Synthesize `text` sentence by sentence (see
+    /// [`crate::split_sentences`]), returning one [`SynthAudio`] per
+    /// chunk in order. The default implementation is exactly a loop
+    /// over [`Engine::synthesize`]; backends need no streaming TTS
+    /// support of their own. Concatenating the returned samples
+    /// yields the chunked-stream audio. Errors when the text holds
+    /// no sentence (empty input) or when a later chunk reports a
+    /// different sample rate than the first, which would corrupt a
+    /// concatenated PCM stream.
+    fn synthesize_chunked(
+        &self,
+        text: &str,
+        voice: &str,
+        opts: &SynthOpts,
+    ) -> Result<Vec<SynthAudio>, EngineError> {
+        let chunks = crate::split_sentences(text);
+        if chunks.is_empty() {
+            return Err(EngineError::InvalidAudio(
+                "empty text: no sentences to synthesize".into(),
+            ));
+        }
+        let mut out: Vec<SynthAudio> = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            let audio = self.synthesize(chunk, voice, opts)?;
+            if let Some(first) = out.first()
+                && audio.sample_rate != first.sample_rate
+            {
+                return Err(EngineError::Inference(format!(
+                    "chunked synthesis sample rate changed: {} Hz then {} Hz",
+                    first.sample_rate, audio.sample_rate
+                )));
+            }
+            out.push(audio);
+        }
+        Ok(out)
+    }
+
     /// Start one streaming STT session. Backends without a streaming
     /// model keep this default and report
     /// [`EngineError::Unsupported`].
@@ -213,6 +250,94 @@ mod tests {
         assert_eq!(opts.language, None);
         assert_eq!(opts.endpoint_silence_ms, 1200);
         assert_eq!(opts.max_segment_ms, 55_000);
+    }
+
+    /// Word-at-a-time synthesizer: one sample per word carrying the
+    /// word length, independent of chunking. Records every text it
+    /// was asked to synthesize.
+    struct WordStub(std::sync::Mutex<Vec<String>>);
+
+    impl Engine for WordStub {
+        fn name(&self) -> &str {
+            "word-stub"
+        }
+        fn info(&self) -> EngineInfo {
+            EngineInfo {
+                stt_sample_rate: 16000,
+                tts_sample_rate: Some(24000),
+                streaming_stt: false,
+            }
+        }
+        fn voices(&self) -> Vec<VoiceInfo> {
+            vec![VoiceInfo {
+                id: "v".into(),
+                name: "V".into(),
+            }]
+        }
+        fn transcribe(
+            &self,
+            _audio: &Audio16kMono,
+            _opts: &TranscribeOpts,
+        ) -> Result<Transcript, EngineError> {
+            Err(EngineError::Unsupported("stub".into()))
+        }
+        fn synthesize(
+            &self,
+            text: &str,
+            _voice: &str,
+            _opts: &SynthOpts,
+        ) -> Result<SynthAudio, EngineError> {
+            self.0.lock().unwrap().push(text.to_string());
+            Ok(SynthAudio {
+                samples: text
+                    .split_whitespace()
+                    .map(|w| w.chars().count() as f32)
+                    .collect(),
+                sample_rate: if text.contains("Second") {
+                    16000
+                } else {
+                    24000
+                },
+            })
+        }
+    }
+
+    #[test]
+    fn synthesize_chunked_concatenation_equals_one_shot_words() {
+        let engine = WordStub(std::sync::Mutex::new(Vec::new()));
+        let text = "Dr. Smith paid 3.50 dollars. Then he left the shop.";
+        let chunks = engine
+            .synthesize_chunked(text, "v", &SynthOpts::default())
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        let recorded = engine.0.lock().unwrap().clone();
+        assert_eq!(recorded, crate::split_sentences(text));
+        let one_shot = engine.synthesize(text, "v", &SynthOpts::default()).unwrap();
+        let joined: Vec<f32> = chunks.iter().flat_map(|c| c.samples.clone()).collect();
+        assert_eq!(joined, one_shot.samples);
+        assert_eq!(
+            recorded
+                .iter()
+                .flat_map(|c| c.split_whitespace().map(str::to_string))
+                .collect::<Vec<_>>(),
+            text.split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+
+        let err = engine
+            .synthesize_chunked("  ", "v", &SynthOpts::default())
+            .expect_err("empty text must error");
+        assert!(matches!(err, EngineError::InvalidAudio(_)), "{err}");
+
+        let err = engine
+            .synthesize_chunked(
+                "First sentence is here. Second one follows it.",
+                "v",
+                &SynthOpts::default(),
+            )
+            .expect_err("sample-rate change must error");
+        assert!(matches!(err, EngineError::Inference(_)), "{err}");
     }
 
     #[test]

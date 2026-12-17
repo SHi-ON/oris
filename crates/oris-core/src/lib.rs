@@ -3,9 +3,11 @@
 
 pub mod engine;
 pub mod models;
+pub mod text;
 
 pub use engine::{
     Audio16kMono, Engine, EngineError, EngineInfo, StreamEvent, StreamSttOpts, StreamingSttSession,
     SynthAudio, SynthOpts, TranscribeOpts, Transcript, VoiceInfo,
 };
 pub use models::{ModelError, ModelFile, ModelInfo, ModelKind};
+pub use text::{MAX_CHUNK_CHARS, MIN_TRAILING_CHARS, SentenceSplitter, split_sentences};
