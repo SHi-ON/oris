@@ -192,8 +192,11 @@ impl StreamSession {
         }
         #[cfg(feature = "nspeech")]
         {
-            let device =
-                speech::parakeet::get_device().map_err(|e| EngineError::Model(e.to_string()))?;
+            // Same device the model was loaded on: re-resolving via
+            // `get_device()` can mint a second Metal instance, which
+            // candle rejects against the loaded weights (see the
+            // device note in `engine.rs`).
+            let device = engine.device().clone();
             let vad = SileroVad::load_from_gguf_mmap(engine.assets_dir(), &device)
                 .map_err(|e| EngineError::Model(e.to_string()))?;
             let vad_stream =

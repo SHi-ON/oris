@@ -27,6 +27,17 @@
 //! mutated. Rayon's global pool is once-per-process, so a later
 //! `load` with a different thread count fails, naming the count the
 //! pool was first built with.
+//!
+//! Device: the candle device is chosen once in
+//! [`NspeechEngine::load`] via upstream
+//! `speech::parakeet::get_device()` and stored on the engine, and
+//! every operation reuses that same device. Upstream's
+//! `get_device()` mints a fresh Metal device instance per call on
+//! macOS, and candle rejects binary ops mixing tensors from two
+//! Metal instances even on the same GPU, so re-resolving the device
+//! per operation failed with a device-mismatch error. On Linux and
+//! with `PARAKEET_DEVICE=cpu` upstream returns the CPU device, where
+//! re-resolution happened to be harmless.
 
 use std::path::Path;
 #[cfg(feature = "nspeech")]
@@ -196,6 +207,10 @@ pub struct NspeechEngine {
     voice_path: PathBuf,
     #[cfg(feature = "nspeech")]
     assets_dir: PathBuf,
+    /// Device chosen once at load; all operations run on it (see the
+    /// module docs on why it must not be re-resolved per operation).
+    #[cfg(feature = "nspeech")]
+    device: candle_core::Device,
 }
 
 #[cfg(feature = "nspeech")]
@@ -210,6 +225,10 @@ impl NspeechEngine {
 
     pub(crate) fn assets_dir(&self) -> &Path {
         &self.assets_dir
+    }
+
+    pub(crate) fn device(&self) -> &candle_core::Device {
+        &self.device
     }
 }
 
@@ -265,6 +284,7 @@ impl NspeechEngine {
                 phonemizer,
                 voice_path: assets.join("kokoro-af_heart.safetensors"),
                 assets_dir: assets,
+                device,
             })
         }
     }
@@ -309,11 +329,9 @@ impl Engine for NspeechEngine {
                 return Err(EngineError::InvalidAudio("empty audio".into()));
             }
             let start = Instant::now();
-            let device = speech::parakeet::get_device()
-                .map_err(|e| EngineError::Inference(e.to_string()))?;
             let text = self
                 .moonshine
-                .transcribe(&audio.samples, &device)
+                .transcribe(&audio.samples, &self.device)
                 .map_err(|e| EngineError::Inference(e.to_string()))?;
             // Batch `MoonshineModel::transcribe` returns bare text:
             // no word/segment timestamps exist on this path, so both
@@ -359,9 +377,7 @@ impl Engine for NspeechEngine {
                     "no valid tokens produced from text".into(),
                 ));
             }
-            let device = speech::parakeet::get_device()
-                .map_err(|e| EngineError::Inference(e.to_string()))?;
-            let style = KokoroModel::load_voice(&self.voice_path, tokens.len() + 2, &device)
+            let style = KokoroModel::load_voice(&self.voice_path, tokens.len() + 2, &self.device)
                 .map_err(|e| EngineError::Inference(e.to_string()))?;
             let samples = self
                 .kokoro
