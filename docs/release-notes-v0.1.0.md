@@ -81,7 +81,8 @@ the [README](https://github.com/SHi-ON/oris#quickstart).
   the canonical run: RTF p50 for the 354-character `long` fixture
   was 1.2845 with `sherpa` at 4 threads and 1.2774 with `nspeech` at
   6 threads. These runs were not streaming, so time to first audio
-  equaled total latency.
+  equaled total latency. Streaming (WebSocket/SSE) landed on
+  `main` after this tag was cut, so it is not part of v0.1.0.
 - A server built without the `nspeech` feature exits before listening
   for `--engine nspeech`, with a (501) hint to rebuild with
   `--features nspeech`.
