@@ -67,6 +67,8 @@ expects a 16 kHz mono WAV upload in the `file` field and returns JSON
 with a `text` field. `GET /v1/capabilities` reports the engine, voices,
 and sample rates of the running server.
 
+Other endpoints: `GET /health` and its alias `GET /healthz` report liveness, `GET /v1/models` and `GET /v1/models/{id}` list registry models, and `GET /v1/audio/transcriptions/stream` is a WebSocket streaming STT endpoint (binary 16 kHz PCM in, partial/final JSON events out). Transcriptions also accept multipart `response_format` values `verbose_json`, `text`, `srt`, and `vtt`, and `stream=true` for server-sent events. Speech accepts `"stream": true` with `response_format: "pcm"` for sentence-chunked PCM.
+
 Run the built-in benchmarks (see [Benchmarks](#benchmarks)). This
 reduced example runs in minutes, longer on loaded hosts. Before the
 server example, stop the quickstart server first (`bench server`
@@ -101,14 +103,12 @@ request method=GET path=/v1/audio/voices status=200 elapsed_ms=1.23 bytes_in=- b
 Only the path is logged, never the query string. `bytes_in` is the
 request `Content-Length` and `bytes_out` the response length
 (header, or the body's known exact length); unknown lengths
-(chunked/streaming) are `-`. `/health` probes are excluded unless
-`ORIS_LOG_HEALTH_REQUESTS=1` is also set.
+(chunked/streaming) are `-`. /health and /health/... probes are excluded unless ORIS_LOG_HEALTH_REQUESTS=1 is also set (the /healthz alias is logged).
 
 ## Benchmarks
 
 The full results, host description, and measurement protocol are in
-[docs/benchmarks.md](https://github.com/SHi-ON/oris/blob/main/docs/benchmarks.md), computed from the raw JSON
-files in [`benches/results/`](https://github.com/SHi-ON/oris/tree/main/benches/results). Headline numbers from
+[docs/benchmarks.md](https://github.com/SHi-ON/oris/blob/main/docs/benchmarks.md). The engine-mode numbers are computed from the raw JSON files in `benches/results/`; most server-mode raw files are not published, as noted in that document. Headline numbers from
 that run (AMD Ryzen 5 3600X, 12 logical CPUs, shared host):
 
 - Speech-to-text with the `sherpa` engine at 4 threads: RTF p50 0.0703,
@@ -152,6 +152,8 @@ fresh models directory needs no separate `oris models download` step.
 It is off by default, and `--auto` together with `--offline` is a
 startup error naming the conflict. `--offline` on `oris serve` never
 accesses the network.
+
+`oris serve` also reads an optional `oris.yaml` config file (path from `--config` or `$ORIS_CONFIG`, otherwise `./oris.yaml`, then `$XDG_CONFIG_HOME/oris/oris.yaml`, then `~/.config/oris/oris.yaml`). Per key, a CLI flag beats the environment variable, which beats the file, which beats the built-in default. Copy `oris.yaml.example` to get started.
 
 The `nspeech` model files are quantized GGUF assets distributed
 through this repository's release assets. The model registry URLs
