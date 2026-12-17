@@ -2191,4 +2191,567 @@ mod tests {
         let (status, _, _) = send(router(true), req).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
+    // -- Streaming STT WebSocket route --
+
+    /// Fake session: one partial per push, one final on finish.
+    struct FakeStreamSession {
+        total_samples: usize,
+    }
+
+    impl StreamingSttSession for FakeStreamSession {
+        fn push(&mut self, samples: &[f32]) -> Result<Vec<StreamEvent>, EngineError> {
+            self.total_samples += samples.len();
+            Ok(vec![StreamEvent::Partial {
+                text: "partial".into(),
+                segment: 1,
+                start_ms: 0,
+                end_ms: (self.total_samples / 16) as u64,
+            }])
+        }
+        fn finish(&mut self) -> Result<Vec<StreamEvent>, EngineError> {
+            Ok(vec![StreamEvent::Final {
+                text: "hello from stub stream".into(),
+                segment: 1,
+                start_ms: 0,
+                end_ms: (self.total_samples / 16) as u64,
+            }])
+        }
+    }
+
+    /// Stub engine that advertises streaming STT.
+    struct StubStreamEngine;
+
+    impl Engine for StubStreamEngine {
+        fn name(&self) -> &str {
+            "stub-stream"
+        }
+        fn info(&self) -> EngineInfo {
+            EngineInfo {
+                stt_sample_rate: 16_000,
+                tts_sample_rate: Some(24_000),
+                streaming_stt: true,
+            }
+        }
+        fn voices(&self) -> Vec<VoiceInfo> {
+            vec![VoiceInfo {
+                id: "voice-a".into(),
+                name: "Voice A".into(),
+            }]
+        }
+        fn transcribe(
+            &self,
+            _audio: &Audio16kMono,
+            _opts: &TranscribeOpts,
+        ) -> Result<Transcript, EngineError> {
+            Ok(Transcript {
+                text: "hello from stub".into(),
+                engine_ms: 1,
+            })
+        }
+        fn synthesize(
+            &self,
+            _text: &str,
+            _voice: &str,
+            _opts: &SynthOpts,
+        ) -> Result<SynthAudio, EngineError> {
+            Ok(SynthAudio {
+                samples: vec![0.0; 2_400],
+                sample_rate: 24_000,
+            })
+        }
+        fn start_stt_stream(
+            &self,
+            _opts: &StreamSttOpts,
+        ) -> Result<Box<dyn StreamingSttSession>, EngineError> {
+            Ok(Box::new(FakeStreamSession { total_samples: 0 }))
+        }
+    }
+
+    fn stream_router(ready: bool) -> Router {
+        build_router(AppState::new(
+            Arc::new(StubStreamEngine),
+            Arc::new(AtomicBool::new(ready)),
+        ))
+    }
+
+    /// Connect expecting the upgrade to be refused pre-upgrade;
+    /// returns (HTTP status, parsed error body). Axum's
+    /// `WebSocketUpgrade` extractor needs a real hyper upgrade, so
+    /// these checks run over loopback TCP, not tower oneshot.
+    async fn connect_refused(url: &str, headers: &[(&str, &str)]) -> (u16, Value) {
+        // A hand-built request needs the handshake headers the
+        // URL conversion would otherwise add.
+        let host = url
+            .split("://")
+            .nth(1)
+            .unwrap_or(url)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let mut req = axum::http::Request::builder()
+            .uri(url)
+            .header("Host", host)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+        for &(name, value) in headers {
+            req = req.header(name, value);
+        }
+        let req = req.body(()).expect("valid client request");
+        match tokio_tungstenite::connect_async(req).await {
+            Ok(_) => panic!("upgrade unexpectedly succeeded"),
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                let status = resp.status().as_u16();
+                let body = resp.into_body().unwrap_or_default();
+                (status, serde_json::from_slice(&body).unwrap())
+            }
+            Err(err) => panic!("expected HTTP refusal, got {err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_route_501_when_engine_has_no_streaming() {
+        // The plain StubEngine reports streaming_stt=false (sherpa
+        // without an online model behaves the same way).
+        let (url, server) = spawn_stream_server(router(true)).await;
+        let (status, v) = connect_refused(&url, &[]).await;
+        assert_eq!(status, 501);
+        assert_eq!(v["error"]["code"], "streaming_unavailable", "{v}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_route_503_when_not_ready_and_session_limit() {
+        let (url, server) = spawn_stream_server(stream_router(false)).await;
+        let (status, v) = connect_refused(&url, &[]).await;
+        assert_eq!(status, 503);
+        assert_eq!(v["error"]["code"], "not_ready", "{v}");
+        server.abort();
+
+        let mut state = AppState::new(Arc::new(StubStreamEngine), Arc::new(AtomicBool::new(true)));
+        state.stream_sessions = Arc::new(tokio::sync::Semaphore::new(0));
+        state.max_stream_sessions = 0;
+        let (url, server) = spawn_stream_server(build_router(state)).await;
+        let (status, v) = connect_refused(&url, &[]).await;
+        assert_eq!(status, 503);
+        assert_eq!(v["error"]["code"], "session_limit", "{v}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_route_403_for_non_loopback_origin() {
+        let (url, server) = spawn_stream_server(stream_router(true)).await;
+        let (status, v) = connect_refused(&url, &[("Origin", "https://evil.example")]).await;
+        assert_eq!(status, 403);
+        assert_eq!(v["error"]["code"], "forbidden_origin", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("evil.example"),
+            "{v}"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn origin_loopback_classification() {
+        for origin in [
+            "http://localhost:18080",
+            "http://127.0.0.1:18080",
+            "http://[::1]:18080",
+            "ws://localhost",
+        ] {
+            assert!(origin_is_loopback(origin), "{origin}");
+        }
+        for origin in ["https://evil.example", "http://192.168.1.5:18080"] {
+            assert!(!origin_is_loopback(origin), "{origin}");
+        }
+    }
+
+    #[test]
+    fn stream_config_frame_validation() {
+        // Defaults when every field is absent.
+        let opts = parse_stream_config(&json!({"type": "config"})).unwrap();
+        assert_eq!(opts, StreamSttOpts::default());
+
+        let opts = parse_stream_config(&json!({
+            "type": "config",
+            "sample_rate": 16000,
+            "encoding": "pcm_s16le",
+            "language": "EN",
+            "endpoint_silence_ms": 800,
+            "max_segment_ms": 30000,
+            "unknown_future_field": true,
+        }))
+        .unwrap();
+        assert_eq!(opts.language.as_deref(), Some("en"));
+        assert_eq!(opts.endpoint_silence_ms, 800);
+        assert_eq!(opts.max_segment_ms, 30_000);
+
+        let err = parse_stream_config(&json!({"sample_rate": 8000})).unwrap_err();
+        let StreamOutbound::Error { kind, message, .. } = err else {
+            panic!("expected wire error");
+        };
+        assert_eq!(kind, "bad_sample_rate");
+        assert!(message.contains("8000"), "{message}");
+
+        let err = parse_stream_config(&json!({"encoding": "opus"})).unwrap_err();
+        let StreamOutbound::Error { kind, .. } = err else {
+            panic!("expected wire error");
+        };
+        assert_eq!(kind, "unsupported_encoding");
+
+        let err = parse_stream_config(&json!({"language": "fr"})).unwrap_err();
+        let StreamOutbound::Error { kind, .. } = err else {
+            panic!("expected wire error");
+        };
+        assert_eq!(kind, "bad_config");
+    }
+
+    /// Bind the router on an ephemeral loopback port; returns the
+    /// base URL and the server task (abort to stop).
+    async fn spawn_stream_server(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::task::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (
+            format!("ws://{addr}/v1/audio/transcriptions/stream"),
+            handle,
+        )
+    }
+
+    type WsClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    use tokio_tungstenite::tungstenite::protocol::{
+        Message as ClientMessage, frame::coding::CloseCode as ClientCloseCode,
+    };
+
+    /// Next text frame as JSON, with a timeout so a wedged server
+    /// fails the test instead of hanging it.
+    async fn next_json(ws: &mut WsClient) -> Value {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("timed out waiting for WS frame")
+            .expect("WS stream ended")
+            .expect("WS stream error");
+        match msg {
+            ClientMessage::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            other => panic!("expected text frame, got {other:?}"),
+        }
+    }
+
+    /// Read frames until one has the given `type` (skipping others).
+    async fn next_json_of_type(ws: &mut WsClient, want: &str) -> Value {
+        loop {
+            let v = next_json(ws).await;
+            if v["type"] == want {
+                return v;
+            }
+        }
+    }
+
+    /// Read until the server's closeframe; returns its code.
+    async fn next_close_code(ws: &mut WsClient) -> ClientCloseCode {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("timed out waiting for WS close")
+            .expect("WS stream ended before close")
+            .expect("WS stream error");
+        match msg {
+            ClientMessage::Close(Some(frame)) => frame.code,
+            other => panic!("expected close frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_ws_config_audio_stop_roundtrip() {
+        let (url, server) = spawn_stream_server(stream_router(true)).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+        let ready = next_json_of_type(&mut ws, "ready").await;
+        assert_eq!(ready["engine"], "stub-stream");
+        assert_eq!(ready["sample_rate"], 16_000);
+        let session = ready["session"].as_str().unwrap().to_string();
+        assert!(!session.is_empty());
+
+        ws.send(ClientMessage::Text(
+            json!({"type": "config", "sample_rate": 16000, "encoding": "pcm_s16le"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        // 100 ms of s16le PCM (1600 samples).
+        let mut pcm = Vec::with_capacity(3_200);
+        for i in 0..1_600i16 {
+            pcm.extend_from_slice(&i.to_le_bytes());
+        }
+        ws.send(ClientMessage::Binary(pcm.into())).await.unwrap();
+
+        let partial = next_json_of_type(&mut ws, "partial").await;
+        assert_eq!(partial["session"], session);
+        assert_eq!(partial["seq"], 1);
+        assert_eq!(partial["segment"], 1);
+        assert_eq!(partial["text"], "partial");
+        assert_eq!(partial["end_ms"], 100);
+
+        ws.send(ClientMessage::Text(
+            json!({"type": "stop"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let fin = next_json_of_type(&mut ws, "final").await;
+        assert_eq!(fin["text"], "hello from stub stream");
+        assert_eq!(fin["seq"], 2);
+
+        let done = next_json_of_type(&mut ws, "done").await;
+        assert_eq!(done["segments"], 1);
+        assert_eq!(done["audio_ms"], 100);
+        assert_eq!(done["partials"], 1);
+
+        assert_eq!(next_close_code(&mut ws).await, ClientCloseCode::Normal);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_ws_bad_sample_rate_config_fatal_1008() {
+        let (url, server) = spawn_stream_server(stream_router(true)).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let _ = next_json_of_type(&mut ws, "ready").await;
+
+        ws.send(ClientMessage::Text(
+            json!({"type": "config", "sample_rate": 8000})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let err = next_json_of_type(&mut ws, "error").await;
+        assert_eq!(err["error"]["kind"], "bad_sample_rate");
+        assert!(
+            err["error"]["message"].as_str().unwrap().contains("8000"),
+            "{err}"
+        );
+        assert_eq!(next_close_code(&mut ws).await, ClientCloseCode::Policy);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_ws_config_after_audio_fatal_1008() {
+        let (url, server) = spawn_stream_server(stream_router(true)).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let _ = next_json_of_type(&mut ws, "ready").await;
+
+        ws.send(ClientMessage::Binary(vec![0u8; 3_200].into()))
+            .await
+            .unwrap();
+        ws.send(ClientMessage::Text(
+            json!({"type": "config", "sample_rate": 16000})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let err = next_json_of_type(&mut ws, "error").await;
+        assert_eq!(err["error"]["kind"], "bad_config");
+        assert_eq!(next_close_code(&mut ws).await, ClientCloseCode::Policy);
+        server.abort();
+    }
+
+    /// Word-normalize for stream-vs-batch comparison: lowercase,
+    /// punctuation stripped, whitespace-collapsed.
+    fn smoke_words(text: &str) -> Vec<String> {
+        text.split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_ascii_lowercase()
+            })
+            .filter(|w| !w.is_empty())
+            .collect()
+    }
+
+    /// Live WebSocket smoke against a real engine: stream the
+    /// fixture WAV as 100 ms s16le frames, collect events until
+    /// `done`, and compare the joined finals (word-normalized)
+    /// against the batch `transcribe` transcript of the same audio.
+    ///
+    /// Run on a host with models, e.g.:
+    /// `ORIS_TEST_MODELS=<models-dir> ORIS_SMOKE_ENGINE=nspeech \
+    ///  cargo test -p oris --features nspeech --bin oris \
+    ///  stream_ws_live_smoke -- --ignored --nocapture`
+    /// `ORIS_TEST_WAV` overrides the fixture (default:
+    /// `benches/fixtures/stt/0.wav` in the workspace, else
+    /// `<models-dir>/jfk.wav`). For `sherpa` without a streaming
+    /// model loaded, the expected outcome is the pre-upgrade 501.
+    #[tokio::test]
+    #[ignore = "requires models: set ORIS_TEST_MODELS and run with --ignored"]
+    async fn stream_ws_live_smoke_matches_batch() {
+        let engine_kind =
+            std::env::var("ORIS_SMOKE_ENGINE").unwrap_or_else(|_| "nspeech".to_string());
+        let models_dir = PathBuf::from(
+            std::env::var("ORIS_TEST_MODELS").expect("set ORIS_TEST_MODELS to the models dir"),
+        );
+        let threads: i32 = std::env::var("ORIS_TEST_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|t: &i32| *t > 0)
+            .unwrap_or(4);
+
+        let engine: Arc<dyn Engine> = match engine_kind.as_str() {
+            "nspeech" => {
+                #[cfg(feature = "nspeech")]
+                {
+                    Arc::new(
+                        oris_nspeech::NspeechEngine::load(&models_dir, threads)
+                            .expect("load nspeech engine"),
+                    )
+                }
+                #[cfg(not(feature = "nspeech"))]
+                {
+                    panic!("--features nspeech required for ORIS_SMOKE_ENGINE=nspeech")
+                }
+            }
+            "sherpa" => {
+                #[cfg(feature = "sherpa")]
+                {
+                    Arc::new(
+                        oris_sherpa::SherpaEngine::load(&models_dir, threads)
+                            .expect("load sherpa engine"),
+                    )
+                }
+                #[cfg(not(feature = "sherpa"))]
+                {
+                    panic!("sherpa feature required for ORIS_SMOKE_ENGINE=sherpa")
+                }
+            }
+            other => panic!("unknown ORIS_SMOKE_ENGINE {other:?}"),
+        };
+
+        let wav_path = std::env::var_os("ORIS_TEST_WAV")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let workspace_fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../benches/fixtures/stt/0.wav");
+                if workspace_fixture.exists() {
+                    workspace_fixture
+                } else {
+                    models_dir.join("jfk.wav")
+                }
+            });
+        let wav_bytes = std::fs::read(&wav_path)
+            .unwrap_or_else(|e| panic!("read fixture {}: {e}", wav_path.display()));
+        let audio = decode_wav(&wav_bytes).expect("fixture must decode as 16 kHz mono WAV");
+
+        let batch = engine
+            .transcribe(&audio, &TranscribeOpts::default())
+            .expect("batch transcribe");
+        eprintln!("batch transcript: {:?}", batch.text);
+
+        let state = AppState::new(engine, Arc::new(AtomicBool::new(true)));
+        let (url, server) = spawn_stream_server(build_router(state)).await;
+        let mut ws = match tokio_tungstenite::connect_async(&url).await {
+            Ok((ws, _)) => ws,
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                if engine_kind == "sherpa" && resp.status().as_u16() == 501 =>
+            {
+                eprintln!(
+                    "sherpa streaming unavailable pre-upgrade (501) as expected \
+                     without a streaming model: {resp:?}"
+                );
+                server.abort();
+                return;
+            }
+            Err(err) => panic!("connect to stream endpoint: {err}"),
+        };
+
+        let ready = next_json_of_type(&mut ws, "ready").await;
+        assert_eq!(ready["engine"], engine_kind);
+        assert_eq!(ready["sample_rate"], 16_000);
+        eprintln!("ready: {ready}");
+
+        ws.send(ClientMessage::Text(
+            json!({
+                "type": "config",
+                "sample_rate": 16000,
+                "encoding": "pcm_s16le",
+                "endpoint_silence_ms": 1200,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        for chunk in audio.samples.chunks(1_600) {
+            let mut pcm = Vec::with_capacity(chunk.len() * 2);
+            for &s in chunk {
+                pcm.extend_from_slice(&to_i16(s).to_le_bytes());
+            }
+            ws.send(ClientMessage::Binary(pcm.into())).await.unwrap();
+        }
+        ws.send(ClientMessage::Text(
+            json!({"type": "stop"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut finals: Vec<String> = Vec::new();
+        let mut partials: u64 = 0;
+        let mut done: Option<Value> = None;
+        let collect = async {
+            loop {
+                let msg = ws.next().await.expect("WS stream ended")?;
+                match msg {
+                    ClientMessage::Text(text) => {
+                        let v: Value = serde_json::from_str(text.as_str())?;
+                        eprintln!("event: {v}");
+                        match v["type"].as_str().unwrap_or_default() {
+                            "partial" => partials += 1,
+                            "final" => {
+                                finals.push(v["text"].as_str().unwrap_or_default().to_string())
+                            }
+                            "error" => panic!("server error event: {v}"),
+                            "done" => {
+                                done = Some(v);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    ClientMessage::Close(frame) => {
+                        panic!("socket closed before done: {frame:?}")
+                    }
+                    _ => {}
+                }
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+        tokio::time::timeout(Duration::from_secs(600), collect)
+            .await
+            .expect("timed out collecting stream events")
+            .expect("collect events");
+        assert_eq!(next_close_code(&mut ws).await, ClientCloseCode::Normal);
+        server.abort();
+
+        let done = done.expect("done event");
+        eprintln!("done: {done} (partials seen by client: {partials})");
+        assert_eq!(
+            done["segments"].as_u64().unwrap(),
+            finals.len() as u64,
+            "done.segments must equal the number of finals"
+        );
+        let streamed = finals.join(" ");
+        eprintln!("streamed finals joined: {streamed:?}");
+        assert_eq!(
+            smoke_words(&streamed),
+            smoke_words(&batch.text),
+            "streamed finals must match the batch transcript word-for-word \
+             (normalized); batch={:?} streamed={streamed:?}",
+            batch.text
+        );
+    }
 }
