@@ -21,6 +21,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -109,6 +110,8 @@ pub enum ModelError {
     },
     #[error("failed to extract {0}: {1}")]
     Extract(String, String),
+    #[error("refusing to install {name} outside the models directory: {message}")]
+    UnsafeInstallPath { name: String, message: String },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -530,6 +533,21 @@ pub fn download(
         )
     };
     fs::create_dir_all(&dest_dir)?;
+    if !is_tar {
+        let canonical_parent = fs::canonicalize(&dest_dir)?;
+        let canonical_models = fs::canonicalize(models_dir)?;
+        if !canonical_parent.starts_with(&canonical_models) {
+            return Err(ModelError::UnsafeInstallPath {
+                name: info.name.to_string(),
+                message: format!(
+                    "destination directory {} resolves to {} outside models directory {}",
+                    dest_dir.display(),
+                    canonical_parent.display(),
+                    canonical_models.display()
+                ),
+            });
+        }
+    }
     let (tmp, tmp_file) = create_tmp_file(&dest_dir, file_name)?;
 
     let result = download_to_tmp(info, tmp_file, progress);
@@ -562,7 +580,13 @@ fn download_to_tmp(
     mut out: fs::File,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), ModelError> {
-    let mut response = ureq::get(info.url)
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(300)))
+        .build();
+    let agent = ureq::Agent::from(config);
+    let mut response = agent
+        .get(info.url)
         .call()
         .map_err(|e| ModelError::Download {
             url: info.url.to_string(),
@@ -742,6 +766,31 @@ mod tests {
         );
         assert!(!dir.join("silero_vad_v5.onnx").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_destination_parent_outside_models_dir_is_rejected() {
+        let dir = temp_dir("symlink-parent");
+        let outside = temp_dir("symlink-outside");
+        std::os::unix::fs::symlink(&outside, dir.join("nspeech")).unwrap();
+        let info = get("nspeech-moonshine-config").unwrap();
+        let err = download(info, &dir, false, &mut |_, _| {}).unwrap_err();
+        assert!(
+            matches!(err, ModelError::UnsafeInstallPath { .. }),
+            "expected UnsafeInstallPath, got {err:?}"
+        );
+        assert!(
+            !outside.join("moonshine-config.json").exists(),
+            "no file may be installed through the symlink"
+        );
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            0,
+            "no temp file may be created through the symlink"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]

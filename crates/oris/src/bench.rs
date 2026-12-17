@@ -526,13 +526,22 @@ fn download_fixture_tarball(dest: &Path) -> Result<(), String> {
             .get(info.url)
             .call()
             .map_err(|e| format!("downloading {}: {e}", info.url))?;
-        let mut reader = response.body_mut().as_reader();
+        let reader = response.body_mut().as_reader();
         let mut out = fs::File::create(&tarball)
             .map_err(|e| format!("creating {}: {e}", tarball.display()))?;
-        std::io::copy(&mut reader, &mut out)
-            .map_err(|e| format!("writing {}: {e}", tarball.display()))?;
+        let copied = {
+            use std::io::Read as _;
+            let mut limited = reader.take(info.bytes.saturating_add(1));
+            std::io::copy(&mut limited, &mut out)
+                .map_err(|e| format!("writing {}: {e}", tarball.display()))?
+        };
+        if copied > info.bytes {
+            return Err(format!(
+                "downloaded tarball exceeds registry size of {} bytes (got {copied})",
+                info.bytes
+            ));
+        }
         drop(out);
-        drop(reader);
         models::verify_file(&tarball, info.sha256, Some(info.bytes))
             .map_err(|e| format!("verifying downloaded tarball: {e}"))?;
         extract_fixture_from_tarball(&tarball, dest)
