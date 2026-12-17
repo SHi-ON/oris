@@ -117,10 +117,10 @@ pub struct ServeArgs {
     /// Auto-download missing models on startup (env ORIS_AUTO).
     #[arg(long, value_name = "BOOL")]
     pub auto: Option<bool>,
-    /// Custom STT model selection (not supported in v0.1.0; oris always loads the registry models from --models-dir).
+    /// Registry model name to load (default: engine default); run oris models list
     #[arg(long)]
     pub stt_model: Option<String>,
-    /// Custom TTS model selection (not supported in v0.1.0; oris always loads the registry models from --models-dir).
+    /// Registry model name to load (default: engine default); run oris models list
     #[arg(long)]
     pub tts_model: Option<String>,
     /// Maximum concurrent streaming STT WebSocket sessions.
@@ -2054,6 +2054,117 @@ where
     Ok(missing)
 }
 
+/// Registry model loaded for offline (batch) STT by each engine.
+fn valid_stt_model(engine: EngineArg) -> &'static str {
+    match engine {
+        EngineArg::Sherpa => "sherpa-whisper-tiny-en",
+        EngineArg::Nspeech => "nspeech-moonshine",
+    }
+}
+
+/// Registry model loaded for TTS by each engine.
+fn valid_tts_model(engine: EngineArg) -> &'static str {
+    match engine {
+        EngineArg::Sherpa => "sherpa-kokoro-int8-en",
+        EngineArg::Nspeech => "nspeech-kokoro",
+    }
+}
+
+/// Sherpa streaming Zipformers: registry STT entries, but for the
+/// streaming route only — never the offline/batch STT model `--stt-model`
+/// selects.
+const STREAMING_ONLY_STT_MODELS: [&str; 2] = [
+    "sherpa-streaming-zipformer-en-20M-2023-02-17",
+    "sherpa-streaming-zipformer-en-2023-06-26",
+];
+
+fn engine_arg_name(engine: EngineArg) -> &'static str {
+    match engine {
+        EngineArg::Sherpa => "sherpa",
+        EngineArg::Nspeech => "nspeech",
+    }
+}
+
+fn validate_named_model(
+    flag: &'static str,
+    kind: models::ModelKind,
+    engine: EngineArg,
+    name: &str,
+) -> Result<(), String> {
+    let valid = match kind {
+        models::ModelKind::Stt => valid_stt_model(engine),
+        _ => valid_tts_model(engine),
+    };
+    if name == valid {
+        return Ok(());
+    }
+    let kind_label = kind.as_str();
+    let engine_name = engine_arg_name(engine);
+    let valid_list = format!("valid {kind_label} model(s) for engine `{engine_name}`: {valid}");
+    if kind == models::ModelKind::Stt && STREAMING_ONLY_STT_MODELS.contains(&name) {
+        return Err(format!(
+            "{flag} `{name}` is a streaming-only STT model and cannot be used as the \
+             offline/batch STT model for engine `{engine_name}`; {valid_list}; \
+             run `oris models list`"
+        ));
+    }
+    if let Some(info) = models::find(name) {
+        // Known registry name, wrong selection: name the mismatch.
+        let other_engine = match engine {
+            EngineArg::Sherpa => EngineArg::Nspeech,
+            EngineArg::Nspeech => EngineArg::Sherpa,
+        };
+        let other_valid = match kind {
+            models::ModelKind::Stt => valid_stt_model(other_engine),
+            _ => valid_tts_model(other_engine),
+        };
+        let same_engine_other_kind = match kind {
+            models::ModelKind::Stt => valid_tts_model(engine),
+            _ => valid_stt_model(engine),
+        };
+        let why = if name == other_valid {
+            format!(
+                "`{name}` is the {kind_label} model for engine `{}`, not `{engine_name}`",
+                engine_arg_name(other_engine)
+            )
+        } else if name == same_engine_other_kind {
+            format!(
+                "`{name}` is a {} model, not a {kind_label} model (engine `{engine_name}`)",
+                info.kind.as_str()
+            )
+        } else {
+            format!(
+                "`{name}` is a registry `{}` entry, not a loadable {kind_label} model \
+                 for engine `{engine_name}`",
+                info.kind.as_str()
+            )
+        };
+        return Err(format!(
+            "{flag} mismatch: {why}; {valid_list}; \
+             run `oris models list`"
+        ));
+    }
+    Err(format!(
+        "unknown model `{name}` for {flag}: {valid_list}; run `oris models list`"
+    ))
+}
+
+/// Validate `--stt-model`/`--tts-model` against the registry names each
+/// engine actually loads. `None` keeps the engine default.
+fn validate_named_models(
+    engine: EngineArg,
+    stt_model: Option<&str>,
+    tts_model: Option<&str>,
+) -> Result<(), String> {
+    if let Some(name) = stt_model {
+        validate_named_model("--stt-model", models::ModelKind::Stt, engine, name)?;
+    }
+    if let Some(name) = tts_model {
+        validate_named_model("--tts-model", models::ModelKind::Tts, engine, name)?;
+    }
+    Ok(())
+}
+
 /// Load the chosen engine (on a blocking task), bind, and serve
 /// until a shutdown signal (graceful shutdown). The engine loads
 /// before binding and the ready flag is set only after a successful
@@ -2064,13 +2175,6 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     }
     if args.stream_max_seconds == 0 {
         return Err("--stream-max-seconds must be positive, got 0".to_string());
-    }
-    if args.stt_model.is_some() || args.tts_model.is_some() {
-        return Err(
-            "custom `--stt-model`/`--tts-model` selection is not supported: \
-                    the engine loads the registry models from --models-dir"
-                .to_string(),
-        );
     }
     let env = crate::config::EnvConfig::from_env();
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
@@ -2095,6 +2199,17 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
     };
     let resolved = resolve_serve_config(&args, models_dir, &env, &file)?;
     let models_dir = resolved.models_dir.clone();
+    validate_named_models(
+        resolved.engine,
+        args.stt_model.as_deref(),
+        args.tts_model.as_deref(),
+    )?;
+    if let Some(name) = &args.stt_model {
+        eprintln!("oris serve: --stt-model {name}");
+    }
+    if let Some(name) = &args.tts_model {
+        eprintln!("oris serve: --tts-model {name}");
+    }
 
     #[cfg(not(feature = "nspeech"))]
     if resolved.engine == EngineArg::Nspeech {
@@ -4554,5 +4669,88 @@ mod tests {
              (normalized); batch={:?} streamed={streamed:?}",
             batch.text
         );
+    }
+
+    #[test]
+    fn named_models_none_and_engine_defaults_accepted() {
+        assert!(validate_named_models(EngineArg::Sherpa, None, None).is_ok());
+        assert!(validate_named_models(EngineArg::Nspeech, None, None).is_ok());
+        assert!(
+            validate_named_models(
+                EngineArg::Sherpa,
+                Some("sherpa-whisper-tiny-en"),
+                Some("sherpa-kokoro-int8-en"),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_named_models(
+                EngineArg::Nspeech,
+                Some("nspeech-moonshine"),
+                Some("nspeech-kokoro"),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn named_models_streaming_only_stt_rejected_for_sherpa() {
+        for name in [
+            "sherpa-streaming-zipformer-en-20M-2023-02-17",
+            "sherpa-streaming-zipformer-en-2023-06-26",
+        ] {
+            let err = validate_named_models(EngineArg::Sherpa, Some(name), None).unwrap_err();
+            assert!(err.contains(name), "{err}");
+            assert!(err.contains("streaming-only"), "{err}");
+            assert!(err.contains("sherpa-whisper-tiny-en"), "{err}");
+        }
+    }
+
+    #[test]
+    fn named_models_cross_engine_rejected_naming_mismatch() {
+        let err =
+            validate_named_models(EngineArg::Sherpa, Some("nspeech-moonshine"), None).unwrap_err();
+        assert!(err.contains("nspeech-moonshine"), "{err}");
+        assert!(err.contains("engine `nspeech`"), "{err}");
+        assert!(err.contains("sherpa-whisper-tiny-en"), "{err}");
+
+        let err = validate_named_models(EngineArg::Nspeech, None, Some("sherpa-kokoro-int8-en"))
+            .unwrap_err();
+        assert!(err.contains("sherpa-kokoro-int8-en"), "{err}");
+        assert!(err.contains("engine `sherpa`"), "{err}");
+        assert!(err.contains("nspeech-kokoro"), "{err}");
+
+        let err = validate_named_models(EngineArg::Nspeech, Some("sherpa-whisper-tiny-en"), None)
+            .unwrap_err();
+        assert!(err.contains("nspeech-moonshine"), "{err}");
+    }
+
+    #[test]
+    fn named_models_unknown_and_wrong_kind_rejected_listing_valid() {
+        let err = validate_named_models(EngineArg::Sherpa, Some("bogus-model"), None).unwrap_err();
+        assert!(err.contains("unknown model `bogus-model`"), "{err}");
+        assert!(err.contains("sherpa-whisper-tiny-en"), "{err}");
+        assert!(err.contains("oris models list"), "{err}");
+
+        let err = validate_named_models(EngineArg::Nspeech, None, Some("bogus-model")).unwrap_err();
+        assert!(err.contains("unknown model `bogus-model`"), "{err}");
+        assert!(err.contains("nspeech-kokoro"), "{err}");
+
+        // Right engine, wrong kind.
+        let err = validate_named_models(EngineArg::Sherpa, Some("sherpa-kokoro-int8-en"), None)
+            .unwrap_err();
+        assert!(err.contains("not a stt model"), "{err}");
+        assert!(err.contains("sherpa-whisper-tiny-en"), "{err}");
+
+        let err = validate_named_models(EngineArg::Sherpa, None, Some("sherpa-whisper-tiny-en"))
+            .unwrap_err();
+        assert!(err.contains("not a tts model"), "{err}");
+        assert!(err.contains("sherpa-kokoro-int8-en"), "{err}");
+
+        // Registry companion entry is not a loadable model selection.
+        let err = validate_named_models(EngineArg::Nspeech, None, Some("nspeech-kokoro-config"))
+            .unwrap_err();
+        assert!(err.contains("nspeech-kokoro-config"), "{err}");
+        assert!(err.contains("nspeech-kokoro"), "{err}");
     }
 }
