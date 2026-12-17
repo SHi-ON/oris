@@ -140,6 +140,23 @@ fn init_rayon_pool(threads: i32) -> Result<(), EngineError> {
     ))
 }
 
+/// Moonshine is English-only: a non-English `language` option is
+/// rejected (mirroring the sherpa whisper-tiny.en wording); empty or
+/// whitespace-only values count as unset.
+fn check_language(language: Option<&str>) -> Result<(), EngineError> {
+    let Some(language) = language else {
+        return Ok(());
+    };
+    let normalized = language.trim().to_ascii_lowercase();
+    if normalized.is_empty() || matches!(normalized.as_str(), "en" | "en-us" | "english") {
+        Ok(())
+    } else {
+        Err(EngineError::Unsupported(format!(
+            "nspeech moonshine is English-only, got language {language:?}"
+        )))
+    }
+}
+
 #[cfg(any(feature = "nspeech", test))]
 fn check_voice(voice: &str) -> Result<(), EngineError> {
     if voice == VOICE_AF_HEART {
@@ -244,8 +261,9 @@ impl Engine for NspeechEngine {
     fn transcribe(
         &self,
         audio: &Audio16kMono,
-        _opts: &TranscribeOpts,
+        opts: &TranscribeOpts,
     ) -> Result<Transcript, EngineError> {
+        check_language(opts.language.as_deref())?;
         #[cfg(not(feature = "nspeech"))]
         {
             let _ = audio;
@@ -348,6 +366,33 @@ mod tests {
             "error must name the first-set count: {msg}"
         );
         assert!(msg.contains("2 threads"), "{msg}");
+    }
+
+    #[test]
+    fn english_and_unset_languages_are_accepted() {
+        for language in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("en"),
+            Some("EN"),
+            Some("en-US"),
+            Some("English"),
+        ] {
+            assert!(
+                check_language(language).is_ok(),
+                "language {language:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn non_english_language_is_rejected() {
+        for language in ["fr", "de-DE", "spanish"] {
+            let err = check_language(Some(language)).expect_err("must fail");
+            assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+            assert!(err.to_string().contains("English-only"), "{err}");
+        }
     }
 
     #[test]
