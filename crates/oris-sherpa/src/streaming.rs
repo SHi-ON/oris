@@ -86,6 +86,8 @@ fn path_string(path: &Path) -> Result<String, EngineError> {
 fn candidate_dirs(models_dir: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![models_dir.to_path_buf()];
     candidates.extend(SUBDIRS.iter().map(|d| models_dir.join(d)));
+    // Hugging Face hub cache snapshots (models--*/snapshots/*/).
+    candidates.extend(crate::engine::hf_snapshot_dirs(models_dir));
     candidates
 }
 

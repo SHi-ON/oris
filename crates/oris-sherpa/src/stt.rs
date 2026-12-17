@@ -10,7 +10,10 @@
 //! 1. flat: `models_dir` itself contains the int8 files;
 //! 2. `models_dir/sherpa-whisper-tiny-en/` (registry name);
 //! 3. `models_dir/sherpa-onnx-whisper-tiny.en/` (extracted tarball name,
-//!    the layout produced by extracting the tarball).
+//!    the layout produced by extracting the tarball);
+//! 4. Hugging Face hub cache snapshots
+//!    (`models_dir/models--*/snapshots/*/`, see
+//!    [`crate::engine::hf_snapshot_dirs`]).
 //!
 //! Required files: `tiny.en-encoder.int8.onnx`,
 //! `tiny.en-decoder.int8.onnx`, `tiny.en-tokens.txt`.
@@ -113,6 +116,7 @@ fn path_string(path: &Path) -> Result<String, EngineError> {
 fn resolve_whisper_dir(models_dir: &Path) -> Result<PathBuf, EngineError> {
     let mut candidates = vec![models_dir.to_path_buf()];
     candidates.extend(SUBDIRS.iter().map(|d| models_dir.join(d)));
+    candidates.extend(crate::engine::hf_snapshot_dirs(models_dir));
 
     for dir in &candidates {
         if dir.join(ENCODER).is_file() && dir.join(DECODER).is_file() && dir.join(TOKENS).is_file()
@@ -296,6 +300,22 @@ mod tests {
     fn word_timings_empty_without_timestamps() {
         let tokens = vec![" Hello".to_string()];
         assert!(word_timings_from_tokens(&tokens, &[], None, 1_000).is_empty());
+    }
+
+    #[test]
+    fn resolve_whisper_dir_finds_hf_snapshot() {
+        let root = std::env::temp_dir().join(format!("oris-stt-hf-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let snap = root.join("models--openai--whisper-tiny.en/snapshots/abc123");
+        std::fs::create_dir_all(&snap).unwrap();
+        for f in [ENCODER, DECODER, TOKENS] {
+            std::fs::write(snap.join(f), b"x").unwrap();
+        }
+        assert_eq!(
+            resolve_whisper_dir(&root).expect("HF snapshot resolves"),
+            snap
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

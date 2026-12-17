@@ -2,12 +2,13 @@
 //! (`stt::SherpaStt`) and the TTS model (`tts::SherpaTts`).
 //!
 //! `load` requires both halves under one `models_dir` (each half keeps
-//! its layout fallbacks: flat dir, registry dir names, and extracted
-//! tarball dir names). `load_stt` / `load_tts` build a one-sided engine
+//! its layout fallbacks: flat dir, registry dir names, extracted
+//! tarball dir names, and Hugging Face hub cache snapshots, see
+//! [`hf_snapshot_dirs`]). `load_stt` / `load_tts` build a one-sided engine
 //! whose other direction returns [`EngineError::Unsupported`]; the
 //! smoke example and one-sided callers use those.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use oris_core::{
     Audio16kMono, Engine, EngineError, EngineInfo, StreamSttOpts, StreamingSttSession, SynthAudio,
@@ -17,6 +18,36 @@ use oris_core::{
 use crate::streaming::SherpaStreamingStt;
 use crate::stt::SherpaStt;
 use crate::tts::SherpaTts;
+
+/// Hugging Face hub cache snapshot dirs under `models_dir`:
+/// `models_dir/models--<org>--<model>/snapshots/<rev>/` for every
+/// `models--*` entry, sorted by path. These are appended after the
+/// flat/registry/tarball candidates by each loader, so existing
+/// layouts keep winning; a loader then matches by required file
+/// names inside a snapshot, whatever org/model/rev named it. A
+/// missing or unreadable `models_dir` yields no snapshots.
+pub(crate) fn hf_snapshot_dirs(models_dir: &Path) -> Vec<PathBuf> {
+    fn subdirs(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        dirs
+    }
+    let mut out = Vec::new();
+    for model_root in subdirs(models_dir).into_iter().filter(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("models--"))
+    }) {
+        out.extend(subdirs(&model_root.join("snapshots")));
+    }
+    out
+}
 
 pub struct SherpaEngine {
     stt: Option<SherpaStt>,
@@ -129,6 +160,29 @@ mod tests {
             .err()
             .expect("must fail");
         assert!(matches!(err, EngineError::Model(_)), "{err}");
+    }
+
+    #[test]
+    fn hf_snapshot_dirs_finds_models_dash_dash_snapshots_sorted() {
+        let root = std::env::temp_dir().join(format!("oris-hf-snapshots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let snap = |rel: &str| {
+            let dir = root.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let b = snap("models--org--b/snapshots/rev2");
+        let a = snap("models--org--a/snapshots/rev1");
+        snap("models--org--a/snapshots/rev0");
+        snap("other--x/snapshots/rev9");
+        snap("models--org--c"); // no snapshots/ dir
+        std::fs::write(root.join("models--org--file"), b"x").unwrap();
+        assert_eq!(
+            hf_snapshot_dirs(&root),
+            vec![root.join("models--org--a/snapshots/rev0"), a, b,]
+        );
+        assert!(hf_snapshot_dirs(&root.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -228,18 +228,25 @@ impl Engine for SherpaTts {
 fn resolve_kokoro(models_dir: &Path) -> Result<(PathBuf, PathBuf), EngineError> {
     let mut candidates: Vec<PathBuf> = vec![models_dir.to_path_buf()];
     candidates.extend(KOKORO_DIR_CANDIDATES.iter().map(|d| models_dir.join(d)));
+    // Hugging Face hub cache snapshots (models--*/snapshots/*/).
+    candidates.extend(crate::engine::hf_snapshot_dirs(models_dir));
 
     let mut lexicon_error: Option<EngineError> = None;
     for dir in &candidates {
         if !KOKORO_FILES.iter().all(|f| dir.join(f).is_file()) {
             continue;
         }
-        let lexicon_candidates = [
+        let mut lexicon_candidates = vec![
             dir.join(LEXICON_FILE),
             models_dir.join(LEXICON_FILE),
             models_dir.join("sherpa-lexicon-en-us").join(LEXICON_FILE),
             models_dir.join("sherpa-lexicon-en-us"),
         ];
+        lexicon_candidates.extend(
+            crate::engine::hf_snapshot_dirs(models_dir)
+                .iter()
+                .map(|d| d.join(LEXICON_FILE)),
+        );
         if let Some(lexicon) = lexicon_candidates.iter().find(|p| p.is_file()) {
             return Ok((dir.clone(), lexicon.clone()));
         }
@@ -349,6 +356,24 @@ fn voice_id_to_sid(voice: &str, num_speakers: i32) -> Result<i32, EngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_kokoro_finds_hf_snapshots_for_model_and_lexicon() {
+        let root = std::env::temp_dir().join(format!("oris-tts-hf-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let kokoro_snap = root.join("models--hexgrad--Kokoro-82M/snapshots/def456");
+        let lexicon_snap = root.join("models--org--lexicon/snapshots/lexrev");
+        std::fs::create_dir_all(&kokoro_snap).unwrap();
+        std::fs::create_dir_all(&lexicon_snap).unwrap();
+        for f in KOKORO_FILES {
+            std::fs::write(kokoro_snap.join(f), b"x").unwrap();
+        }
+        std::fs::write(lexicon_snap.join(LEXICON_FILE), b"x").unwrap();
+        let (dir, lexicon) = resolve_kokoro(&root).expect("HF snapshot model + lexicon resolve");
+        assert_eq!(dir, kokoro_snap);
+        assert_eq!(lexicon, lexicon_snap.join(LEXICON_FILE));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn resolve_kokoro_skips_dir_without_lexicon_to_later_candidate() {
