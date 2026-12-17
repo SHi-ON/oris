@@ -1,5 +1,5 @@
-# Copy to oris.yaml (./oris.yaml is searched first) or point
-# --config / $ORIS_CONFIG at it. Every key is optional; unknown keys
+# Copy to ./oris.yaml, or point --config / $ORIS_CONFIG at a file (an explicit path wins over ./oris.yaml).
+# Every key is optional; unknown keys
 # are ignored. Precedence per key: CLI flag > env var > this file >
 # built-in default.
 engine: sherpa        # sherpa | nspeech (env ORIS_ENGINE)
