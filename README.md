@@ -30,7 +30,11 @@ this repository (published with v0.1.0; if that release is
 unavailable in your environment, those entries return 404). Model
 names come from `oris models list`; `oris models path <name>` prints
 where a named model lives (or would live). `./target/release/oris models download --all`
-downloads every registered model, sherpa and nspeech alike.
+downloads every registered model, sherpa and nspeech alike. The
+`nspeech` engine needs the full asset set, not just one file:
+download `nspeech-moonshine`, `nspeech-kokoro`, and
+`nspeech-silero-vad` (or use `--all`) before serving with
+`--engine nspeech`.
 
 Start the server. It binds to `127.0.0.1:18080` by default:
 
@@ -64,7 +68,10 @@ with a `text` field. `GET /v1/capabilities` reports the engine, voices,
 and sample rates of the running server.
 
 Run the built-in benchmarks (see [Benchmarks](#benchmarks)). This
-reduced example runs in minutes:
+reduced example runs in minutes, longer on loaded hosts. Before the
+server example, stop the quickstart server first (`bench server`
+binds the same default port 18080 and refuses to start while it is
+in use), or pass `--port` to `bench server`:
 
 ```sh
 ./target/release/oris bench engine --engine sherpa --reps 3 --warmup 1 --threads 4 --out bench-engine.json
