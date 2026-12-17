@@ -44,6 +44,17 @@ const MAX_SPEECH_CHARS: usize = 4096;
 /// Concurrent engine calls allowed before requests get 429.
 const ENGINE_PERMITS: usize = 8;
 
+/// `response_format` values the transcriptions route accepts.
+const STT_RESPONSE_FORMATS: [&str; 5] = ["json", "verbose_json", "text", "srt", "vtt"];
+
+/// `response_format` values the speech route accepts (`stream: true`
+/// additionally requires `pcm`).
+const TTS_RESPONSE_FORMATS: [&str; 2] = ["wav", "pcm"];
+
+/// Inclusive `speed` range the speech route accepts.
+const SPEED_MIN: f32 = 0.25;
+const SPEED_MAX: f32 = 4.0;
+
 /// Audio duration cap (seconds) for the nspeech engine, whose batch
 /// transcribe path is only proven up to 60 s.
 const NSPEECH_MAX_AUDIO_SECS: u64 = 60;
@@ -369,19 +380,146 @@ async fn not_found() -> ApiError {
     ApiError::with_code(StatusCode::NOT_FOUND, "not_found", "not found")
 }
 
+/// Engine a registry entry belongs to, from its `sherpa-`/`nspeech-`
+/// name prefix. Registry names are pinned in `oris-core::models`, so
+/// every entry resolves; `None` only guards a future unprefixed entry.
+fn model_engine(name: &str) -> Option<&'static str> {
+    if name.starts_with("sherpa-") {
+        Some("sherpa")
+    } else if name.starts_with("nspeech-") {
+        Some("nspeech")
+    } else {
+        None
+    }
+}
+
+/// OpenAI-style capability (`audio.stt`/`audio.tts`) a model kind
+/// serves, mirroring the manifest shape clients expect. Auxiliary
+/// kinds (VAD, lexicon) serve no audio endpoint directly.
+fn capability_of_kind(kind: models::ModelKind) -> Option<&'static str> {
+    match kind {
+        models::ModelKind::Stt => Some("audio.stt"),
+        models::ModelKind::Tts => Some("audio.tts"),
+        models::ModelKind::Vad | models::ModelKind::Lexicon => None,
+    }
+}
+
+/// True for registry STT entries usable by the streaming route: the
+/// sherpa Zipformer models (either registered revision loads) and
+/// nspeech Moonshine, whose model is streaming-capable upstream.
+fn is_streaming_model(m: &models::ModelInfo) -> bool {
+    m.kind == models::ModelKind::Stt
+        && (m.name.contains("streaming") || m.name == "nspeech-moonshine")
+}
+
+/// One registry entry as a capabilities-manifest model: identity,
+/// owning engine, kind/capability, size, and whether it is installed.
+fn capability_model_json(m: &models::ModelInfo, models_dir: &std::path::Path) -> Value {
+    json!({
+        "id": m.name,
+        "name": m.name,
+        "engine": model_engine(m.name),
+        "kind": m.kind.as_str(),
+        "capability": capability_of_kind(m.kind),
+        "bytes": m.bytes,
+        "url": m.url,
+        "downloaded": m.is_downloaded(models_dir),
+        "streaming": is_streaming_model(m),
+    })
+}
+
 async fn capabilities(State(state): State<AppState>) -> Json<Value> {
     let info = state.engine.info();
+    let manifest_models: Vec<Value> = models::REGISTRY
+        .iter()
+        .map(|m| capability_model_json(m, &state.models_dir))
+        .collect();
+    let mut by_capability = serde_json::Map::new();
+    let mut by_engine = serde_json::Map::new();
+    fn push_group(map: &mut serde_json::Map<String, Value>, key: &str, name: &str) {
+        map.entry(key.to_string())
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap()
+            .push(json!(name));
+    }
+    for m in models::REGISTRY {
+        if let Some(cap) = capability_of_kind(m.kind) {
+            push_group(&mut by_capability, cap, m.name);
+        }
+        if let Some(engine) = model_engine(m.name) {
+            push_group(&mut by_engine, engine, m.name);
+        }
+    }
+    let streaming_models: Vec<Value> = models::REGISTRY
+        .iter()
+        .filter(|m| {
+            is_streaming_model(m) && model_engine(m.name) == Some(state.engine_name.as_str())
+        })
+        .map(|m| {
+            json!({
+                "id": m.name,
+                "name": m.name,
+                "downloaded": m.is_downloaded(&state.models_dir),
+            })
+        })
+        .collect();
+    // The trait requires transcribe+synthesize, but a sherpa instance
+    // loaded STT-only has no TTS rate; only advertise `audio.tts`
+    // when this instance can actually synthesize.
+    let mut capability_list = vec!["audio.stt"];
+    if info.tts_sample_rate.is_some() {
+        capability_list.push("audio.tts");
+    }
     Json(json!({
+        "service": "oris",
+        "description": "OpenAI-compatible speech server (STT and TTS) \
+                        running entirely on CPU. Point any OpenAI client \
+                        at this base URL.",
+        "openai_compatible": true,
         "engine": state.engine_name,
+        "capabilities": capability_list,
         "info": {
             "stt_sample_rate": info.stt_sample_rate,
             "tts_sample_rate": info.tts_sample_rate,
             "streaming_stt": info.streaming_stt,
         },
+        "models": manifest_models,
+        "models_by_capability": by_capability,
+        "models_by_engine": by_engine,
+        "formats": {
+            "stt": {
+                "request_content_types": ["multipart/form-data"],
+                "audio_formats": ["wav"],
+                "audio": {
+                    "sample_rate": info.stt_sample_rate,
+                    "channels": 1,
+                    "bits_per_sample": 16,
+                },
+                "response_formats": STT_RESPONSE_FORMATS,
+            },
+            "tts": {
+                "request_content_types": ["application/json"],
+                "response_formats": TTS_RESPONSE_FORMATS,
+                "stream_response_format": "pcm",
+                "sample_rate": info.tts_sample_rate,
+            },
+        },
+        "limits": {
+            "max_body_bytes": MAX_BODY_BYTES,
+            "max_speech_input_chars": MAX_SPEECH_CHARS,
+            "speed_min": SPEED_MIN,
+            "speed_max": SPEED_MAX,
+            "max_audio_secs": state.max_audio_secs,
+            "concurrent_engine_permits": ENGINE_PERMITS,
+            "max_stream_sessions": state.max_stream_sessions,
+            "stream_max_seconds": state.stream_max_seconds,
+        },
         "voices": voices_json(&state),
         "streaming": {
             "stt_ws": "/v1/audio/transcriptions/stream",
             "stt_ws_available": info.streaming_stt,
+            "stt_available": info.streaming_stt,
             "pcm_frame_ms": [20, 100],
             "stt_sse": "POST /v1/audio/transcriptions with multipart stream=true",
             "stt_sse_events": [
@@ -389,6 +527,11 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
                 "transcript.text.done",
                 "error",
             ],
+            "tts_available": info.tts_sample_rate.is_some(),
+            "tts_stream_format": "pcm",
+            "models": streaming_models,
+            "max_sessions": state.max_stream_sessions,
+            "max_seconds": state.stream_max_seconds,
         },
         "endpoints": [
             "GET /health",
@@ -497,7 +640,7 @@ async fn transcriptions(
         }
     }
     let format = response_format.as_deref().unwrap_or("json");
-    if !matches!(format, "json" | "verbose_json" | "text" | "srt" | "vtt") {
+    if !STT_RESPONSE_FORMATS.contains(&format) {
         return Err(ApiError::bad_request(format!(
             "unsupported response_format `{format}`: expected one of \
              `json`, `verbose_json`, `text`, `srt`, `vtt`"
@@ -1025,7 +1168,7 @@ async fn speech(
         )));
     }
     let format = req.response_format.as_deref().unwrap_or("wav");
-    if format != "wav" && format != "pcm" {
+    if !TTS_RESPONSE_FORMATS.contains(&format) {
         return Err(ApiError::bad_request(format!(
             "unsupported response_format `{format}`: expected `wav` or `pcm`"
         )));
@@ -1038,9 +1181,9 @@ async fn speech(
         )));
     }
     let speed = req.speed.unwrap_or(1.0);
-    if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+    if !speed.is_finite() || !(SPEED_MIN..=SPEED_MAX).contains(&speed) {
         return Err(ApiError::bad_request(format!(
-            "speed must be between 0.25 and 4.0, got {speed}"
+            "speed must be between {SPEED_MIN:.2} and {SPEED_MAX:.1}, got {speed}"
         )));
     }
     let permit = acquire_engine_permit(&state)?;
@@ -2986,6 +3129,82 @@ mod tests {
         assert_eq!(v["engine"], "stub");
         assert_eq!(v["info"]["stt_sample_rate"], 16_000);
         assert_eq!(v["voices"][0]["id"], "voice-a");
+        // Additive manifest fields (Odio-style): service/capability
+        // groups, per-engine models with downloaded flags, formats,
+        // limits, and streaming detail. Existing fields above stay.
+        assert_eq!(v["service"], "oris");
+        assert_eq!(v["openai_compatible"], true);
+        let caps = v["capabilities"].as_array().unwrap();
+        assert!(caps.iter().any(|c| c == "audio.stt"), "{caps:?}");
+        assert!(caps.iter().any(|c| c == "audio.tts"), "{caps:?}");
+        let manifest_models = v["models"].as_array().unwrap();
+        assert!(!manifest_models.is_empty());
+        let find_model = |id: &str| {
+            manifest_models
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("models[] missing {id}"))
+        };
+        let whisper = find_model("sherpa-whisper-tiny-en");
+        assert_eq!(whisper["name"], "sherpa-whisper-tiny-en");
+        assert_eq!(whisper["engine"], "sherpa");
+        assert_eq!(whisper["kind"], "stt");
+        assert_eq!(whisper["capability"], "audio.stt");
+        assert!(whisper["downloaded"].is_boolean());
+        assert_eq!(whisper["streaming"], false);
+        assert_eq!(
+            find_model("sherpa-streaming-zipformer-en-20M-2023-02-17")["streaming"],
+            true
+        );
+        let moonshine = find_model("nspeech-moonshine");
+        assert_eq!(moonshine["engine"], "nspeech");
+        assert_eq!(moonshine["streaming"], true);
+        assert_eq!(
+            find_model("sherpa-kokoro-int8-en")["capability"],
+            "audio.tts"
+        );
+        assert!(find_model("sherpa-silero-vad-v5")["capability"].is_null());
+        for m in manifest_models {
+            assert!(m["downloaded"].is_boolean(), "{m}");
+            assert!(!m["engine"].is_null(), "{m}");
+        }
+        assert!(
+            v["models_by_capability"]["audio.stt"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n == "sherpa-whisper-tiny-en")
+        );
+        assert!(
+            v["models_by_engine"]["nspeech"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n == "nspeech-moonshine")
+        );
+        assert_eq!(
+            v["formats"]["stt"]["response_formats"],
+            json!(["json", "verbose_json", "text"])
+        );
+        assert_eq!(v["formats"]["stt"]["audio"]["sample_rate"], 16_000);
+        assert_eq!(
+            v["formats"]["tts"]["response_formats"],
+            json!(["wav", "pcm"])
+        );
+        assert_eq!(v["formats"]["tts"]["stream_response_format"], "pcm");
+        assert_eq!(v["formats"]["tts"]["sample_rate"], 24_000);
+        assert_eq!(v["limits"]["max_body_bytes"], json!(MAX_BODY_BYTES));
+        assert_eq!(
+            v["limits"]["max_speech_input_chars"],
+            json!(MAX_SPEECH_CHARS)
+        );
+        assert_eq!(v["limits"]["speed_min"], json!(0.25));
+        assert_eq!(v["limits"]["speed_max"], json!(4.0));
+        assert!(v["limits"]["max_audio_secs"].is_null());
+        assert_eq!(v["streaming"]["stt_ws_available"], false);
+        assert_eq!(v["streaming"]["tts_available"], true);
+        assert_eq!(v["streaming"]["tts_stream_format"], "pcm");
+        assert!(v["streaming"]["models"].as_array().unwrap().is_empty());
         assert!(
             v["endpoints"]
                 .as_array()
