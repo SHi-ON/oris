@@ -15,10 +15,12 @@
 //!
 //! Known gap measured on VVPS with the registered 20M int8 model
 //! (2026-12-17): the streamed final drops the leading words
-//! "After early nightfall" and renders the last word as "BRAFFLEL"
-//! against batch "brothels". The smoke therefore asserts the stable
-//! body words and prints the word diff; tighten it to word equality
-//! when a session or model change closes the gap.
+//! "After early nightfall" and renders the last word as "BRAFFLELS"
+//! against batch "brothels" (the trailing "S" is restored by the
+//! `finish` flush pad; the mid-word garble and leading drop are
+//! 20M-model behavior). With the 2023-06-26 model the same fixture
+//! reaches word-normalized parity with batch. The smoke therefore
+//! asserts the stable body words and prints the word diff.
 
 use std::path::{Path, PathBuf};
 

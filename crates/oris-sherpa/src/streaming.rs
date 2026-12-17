@@ -69,6 +69,13 @@ const BATCH_SAMPLES: usize = 1600;
 /// Minimum audio between partial emissions (250 ms). Caps decode and
 /// result-serialization cost per push.
 const PARTIAL_MIN_INTERVAL_SAMPLES: u64 = 4000;
+/// Silence fed in `finish` before `input_finished` (480 ms): gives the
+/// encoder frames after the last speech frame so the decoder emits
+/// final token pieces (without it, `brothels` truncates to `brothel`
+/// and `country` to `count` on the 2023-06-26 model). 320 ms sufficed
+/// on the measured fixtures; 480 ms leaves margin and stays below the
+/// 1.2 s endpoint rule, so the final normally comes from `finish`.
+const FLUSH_PAD_SAMPLES: usize = 7680;
 
 struct ModelPaths {
     encoder: PathBuf,
@@ -327,20 +334,38 @@ impl StreamingSttSession for SherpaStreamingSession {
         if !self.buffer.is_empty() {
             let batch = std::mem::take(&mut self.buffer);
             self.stream.accept_waveform(16000, &batch);
+            self.decode_ready();
+        }
+        // Flush trailing token pieces: `input_finished` alone does not
+        // give the encoder frames after the final speech frame, so the
+        // last token piece(s) stay undecoded. Feeding silence through
+        // the normal decode+harvest path emits them; if the pad crosses
+        // the endpoint rule the endpoint final is collected here and
+        // the post-pad text is then empty. Synthetic pad is not counted
+        // in `total_samples`, so event timestamps stay on real audio.
+        let mut events = Vec::new();
+        let mut remaining = FLUSH_PAD_SAMPLES;
+        while remaining > 0 {
+            let n = remaining.min(BATCH_SAMPLES);
+            self.stream.accept_waveform(16000, &vec![0.0f32; n]);
+            remaining -= n;
+            self.decode_ready();
+            events.extend(self.harvest());
         }
         self.stream.input_finished();
         self.decode_ready();
 
         let text = self.current_text();
         if text.is_empty() {
-            return Ok(Vec::new());
+            return Ok(events);
         }
-        Ok(vec![StreamEvent::Final {
+        events.push(StreamEvent::Final {
             text,
             segment: self.segment,
             start_ms: self.segment_start_ms,
             end_ms: self.end_ms(),
-        }])
+        });
+        Ok(events)
     }
 }
 
