@@ -118,7 +118,10 @@ mod tests {
         let Some(super::Command::Serve(args)) = cli.command else {
             panic!("expected serve command");
         };
-        assert!(args.auto.is_none() && !args.offline, "auto/offline default off");
+        assert!(
+            args.auto.is_none() && !args.offline,
+            "auto/offline default off"
+        );
 
         let cli = Cli::try_parse_from(["oris", "serve", "--auto"]).unwrap();
         let Some(super::Command::Serve(args)) = cli.command else {

@@ -262,7 +262,7 @@ impl NspeechEngine {
         &self.assets_dir
     }
 
-    pub(crate) fn device(&self) -> &candle_core::Device {
+    pub(crate) fn device(&self) -> Option<&candle_core::Device> {
         self.device.as_ref()
     }
 }

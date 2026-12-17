@@ -30,7 +30,8 @@ use clap::{Args, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use oris_core::{
     Audio16kMono, Engine, EngineError, EngineInfo, SegmentTiming, StreamEvent, StreamSttOpts,
-    StreamingSttSession, SynthOpts, TranscribeOpts, Transcript, VoiceInfo, models, split_sentences,
+    StreamingSttSession, SynthAudio, SynthOpts, TranscribeOpts, Transcript, VoiceInfo, models,
+    split_sentences,
     subtitles::{cues_from_segments, cues_from_words, format_srt, format_vtt},
 };
 use serde::Deserialize;
@@ -127,7 +128,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub voice: Option<String>,
     /// Auto-download missing models on startup (env ORIS_AUTO).
-    #[arg(long, value_name = "BOOL")]
+    /// Bare `--auto` means true; `--auto=false` forces it off.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     pub auto: Option<bool>,
     /// Registry model name to load (default: engine default); run oris models list
     #[arg(long)]
@@ -2544,7 +2546,7 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
             ready_shutdown.store(false, Ordering::SeqCst);
             eprintln!("oris serve: shutdown signal received, shutting down");
         });
-    let mut serving_task = tokio::spawn(serving);
+    let mut serving_task = tokio::spawn(async move { serving.await });
 
     let load_result = async move {
         if resolved.auto {
@@ -2906,6 +2908,8 @@ mod tests {
             Ok(Transcript {
                 text: "noise".to_string(),
                 engine_ms: 1,
+                words: Vec::new(),
+                segments: Vec::new(),
             })
         }
         fn synthesize(
@@ -3385,7 +3389,7 @@ mod tests {
         );
         assert_eq!(
             v["formats"]["stt"]["response_formats"],
-            json!(["json", "verbose_json", "text"])
+            json!(["json", "verbose_json", "text", "srt", "vtt"])
         );
         assert_eq!(v["formats"]["stt"]["audio"]["sample_rate"], 16_000);
         assert_eq!(
@@ -4341,6 +4345,8 @@ mod tests {
             Ok(Transcript {
                 text: "batch should not be used".into(),
                 engine_ms: 1,
+                words: Vec::new(),
+                segments: Vec::new(),
             })
         }
         fn synthesize(
@@ -4393,6 +4399,8 @@ mod tests {
             Ok(Transcript {
                 text: "hello from sherpa stub".into(),
                 engine_ms: 1,
+                words: Vec::new(),
+                segments: Vec::new(),
             })
         }
         fn synthesize(
