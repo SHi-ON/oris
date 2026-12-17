@@ -8,11 +8,53 @@ Oris provides speech-to-text and text-to-speech that runs entirely on CPU, serve
 cargo build --release
 ```
 
-## Usage
+## Quickstart
+
+Build the server (the default build includes the `sherpa` engine):
 
 ```sh
-./target/release/oris --help
-./target/release/oris --version
+cargo build --release
+```
+
+List and download the speech models. Downloads are verified against
+pinned SHA-256 hashes and stored under `./models` by default:
+
+```sh
+./target/release/oris models list
+./target/release/oris models download --all
+./target/release/oris models path <name>
+```
+
+Start the server. It binds to `127.0.0.1:18080` by default:
+
+```sh
+./target/release/oris serve --engine sherpa --threads 4
+```
+
+Check readiness, list voices, transcribe a 16 kHz mono WAV file, and
+synthesize speech:
+
+```sh
+curl http://127.0.0.1:18080/health/ready
+curl http://127.0.0.1:18080/v1/audio/voices
+curl -F file=@clip.wav http://127.0.0.1:18080/v1/audio/transcriptions
+curl -X POST http://127.0.0.1:18080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "Hello world.", "response_format": "wav"}' \
+  --output hello.wav
+```
+
+The speech request accepts an optional `voice` (see the voices list)
+and `response_format` of `wav` or `pcm`. The transcription endpoint
+expects a 16 kHz mono WAV upload in the `file` field and returns JSON
+with a `text` field. `GET /v1/capabilities` reports the engine, models,
+voices, and sample rates of the running server.
+
+Run the built-in benchmarks (see [Benchmarks](#benchmarks)):
+
+```sh
+./target/release/oris bench engine --engine sherpa --out bench-engine.json
+./target/release/oris bench server --engine sherpa --out bench-server.json
 ```
 
 The binary provides three subcommands:
@@ -21,9 +63,46 @@ The binary provides three subcommands:
 - `oris models` — list, download, and locate speech models.
 - `oris bench` — benchmark speech engines and the HTTP server.
 
-Models are stored under `./models` by default. This workspace skeleton
-is still being built out, so the subcommands currently report that they
-are not yet implemented.
+## Benchmarks
+
+The full results, host description, and measurement protocol are in
+[docs/benchmarks.md](docs/benchmarks.md), computed from the raw JSON
+files in [`benches/results/`](benches/results/). Headline numbers from
+that run (AMD Ryzen 5 3600X, 12 logical CPUs, shared host):
+
+- Speech-to-text with the `sherpa` engine at 4 threads: RTF p50 0.0703,
+  mean latency 470.7 ms for a 6.625 s clip.
+- Text-to-speech on the 44-character `voxline` fixture: RTF p50 0.8907
+  with `nspeech` at 6 threads (mean latency 3017.0 ms), against 1.2466
+  with `sherpa` at 4 threads (mean latency 3559.8 ms).
+- HTTP overhead on the standard server cells was small next to engine
+  latency (for example 39.3 ms on a 458.5 ms sherpa speech-to-text
+  server mean).
+
+See [docs/benchmarks.md](docs/benchmarks.md) for thread sweeps, server
+overhead, concurrency throughput, and the shared-host caveats that
+apply to these numbers.
+
+## Engines
+
+Select the inference engine with `--engine sherpa|nspeech` on
+`oris serve` and `oris bench`. The default is `sherpa`. `--threads N`
+sets the engine thread count (default 4, always an explicit positive
+value).
+
+- `sherpa` is included in the default build (`cargo build --release`).
+- `nspeech` is optional and requires a build with its Cargo feature:
+  `cargo build --release --features nspeech`. A server built without
+  the feature answers 501 for `--engine nspeech` with a rebuild hint.
+  For engine benchmarks with `nspeech`, use one thread count per
+  invocation.
+
+The `nspeech` model files are quantized GGUF assets distributed
+through this repository's release assets. The model registry URLs
+point at the `assets-v1` release. If those release assets are not
+available in your environment, obtain the same quantized files with
+local quantization and place them under `./models` at the paths shown
+by `oris models path <name>`, or download only the `sherpa` models.
 
 ## License
 
