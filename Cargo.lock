@@ -2093,6 +2093,7 @@ name = "oris-core"
 version = "0.1.0"
 dependencies = [
  "bzip2 0.5.2",
+ "libc",
  "sha2 0.10.9",
  "tar",
  "thiserror 2.0.21",

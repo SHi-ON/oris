@@ -110,6 +110,16 @@ pub enum ModelError {
     },
     #[error("failed to extract {0}: {1}")]
     Extract(String, String),
+    #[error(
+        "insufficient disk space for {name}: need {needed} bytes free, \
+         only {available} bytes available under {models_dir}"
+    )]
+    InsufficientSpace {
+        name: String,
+        needed: u64,
+        available: u64,
+        models_dir: String,
+    },
     #[error("refusing to install {name} outside the models directory: {message}")]
     UnsafeInstallPath { name: String, message: String },
     #[error(transparent)]
@@ -534,6 +544,103 @@ fn extract_tar(tmp: &Path, info: &ModelInfo, models_dir: &Path) -> Result<(), Mo
     Ok(())
 }
 
+/// Total size in bytes of the files an entry installs (the sum of its
+/// [`ModelFile`] sizes).
+fn installed_bytes(info: &ModelInfo) -> u64 {
+    info.files
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.bytes))
+}
+
+/// Free bytes [`download`] must see on the models filesystem before it
+/// starts fetching `info`.
+///
+/// Peak usage while installing is the downloaded artifact plus, for
+/// `.tar.bz2` entries, the extracted files (the tarball temp file is held
+/// until extraction finishes); single files peak at the artifact alone
+/// because the temp file is renamed into place. A 1.25x margin over that
+/// peak covers filesystem overhead and partial leftovers:
+///
+/// - single file: `ceil(1.25 * info.bytes)`
+/// - tar entry: `ceil(1.25 * (info.bytes + sum(info.files.bytes)))`
+pub fn required_free_bytes(info: &ModelInfo) -> u64 {
+    let installed = installed_bytes(info);
+    let peak = if info.url.ends_with(".tar.bz2") {
+        info.bytes.saturating_add(installed)
+    } else {
+        info.bytes
+    };
+    // ceil(peak * 5 / 4) in u128 so the multiplication cannot overflow.
+    let needed = (peak as u128 * 5 + 3) / 4;
+    u64::try_from(needed).unwrap_or(u64::MAX)
+}
+
+/// Free bytes available to unprivileged writers on the filesystem
+/// holding `path` (the `f_bavail` block count, not the root reserve).
+///
+/// Unix-only via `statvfs`; other targets report unbounded space, as
+/// they do not support the server platforms this crate ships for.
+fn free_bytes(path: &Path) -> Result<u64, ModelError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut buf) };
+        if rc != 0 {
+            return Err(ModelError::Io(io::Error::last_os_error()));
+        }
+        let frag = if buf.f_frsize != 0 {
+            buf.f_frsize
+        } else {
+            buf.f_bsize
+        };
+        Ok(buf.f_bavail.saturating_mul(frag))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(u64::MAX)
+    }
+}
+
+/// Minimum free bytes an install must leave visible, or plain
+/// [`required_free_bytes`] when unset/unparseable. `ORIS_MIN_FREE_BYTES`
+/// can only raise the floor (a test/ops hook for exercising the guard on
+/// a roomy disk); it never lowers or bypasses the computed requirement.
+fn required_free_bytes_with_env_floor(info: &ModelInfo) -> u64 {
+    let needed = required_free_bytes(info);
+    match std::env::var("ORIS_MIN_FREE_BYTES") {
+        Ok(v) => v
+            .trim()
+            .parse::<u64>()
+            .map_or(needed, |floor| needed.max(floor)),
+        Err(_) => needed,
+    }
+}
+
+/// Refuse to start a download unless `free_fn(models_dir)` reports at
+/// least the required free bytes.
+fn check_free_space(
+    info: &ModelInfo,
+    models_dir: &Path,
+    free_fn: &dyn Fn(&Path) -> Result<u64, ModelError>,
+) -> Result<(), ModelError> {
+    let needed = required_free_bytes_with_env_floor(info);
+    let available = free_fn(models_dir)?;
+    if available < needed {
+        return Err(ModelError::InsufficientSpace {
+            name: info.name.to_string(),
+            needed,
+            available,
+            models_dir: models_dir.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Download a model artifact into `models_dir`, verify it, and install it.
 ///
 /// - Already-present models (right sizes per [`ModelInfo::is_downloaded`])
@@ -549,6 +656,10 @@ fn extract_tar(tmp: &Path, info: &ModelInfo, models_dir: &Path) -> Result<(), Mo
 ///   single files by atomic rename, `.tar.bz2` archives by extraction
 ///   into `models_dir` followed by a check that the expected files
 ///   were produced.
+/// - Before any network traffic, the free space on the models
+///   filesystem must cover [`required_free_bytes`] (plus the optional
+///   `ORIS_MIN_FREE_BYTES` floor); otherwise the download refuses to
+///   start with [`ModelError::InsufficientSpace`] and writes nothing.
 /// - `progress(downloaded, total)` is called as bytes arrive (and once
 ///   with `(bytes, bytes)` on the already-downloaded no-op path).
 pub fn download(
@@ -556,6 +667,16 @@ pub fn download(
     models_dir: &Path,
     offline: bool,
     progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), ModelError> {
+    download_inner(info, models_dir, offline, progress, &free_bytes)
+}
+
+fn download_inner(
+    info: &ModelInfo,
+    models_dir: &Path,
+    offline: bool,
+    progress: &mut dyn FnMut(u64, u64),
+    free_fn: &dyn Fn(&Path) -> Result<u64, ModelError>,
 ) -> Result<(), ModelError> {
     if info.is_downloaded(models_dir) {
         match verify_installed_files(info, models_dir) {
@@ -606,6 +727,11 @@ pub fn download(
             });
         }
     }
+    // Refuse before creating the temp file or touching the network:
+    // a model that cannot finish installing must not fill the disk
+    // halfway. dest_dir/models_dir exist by now, so statvfs resolves
+    // the real destination filesystem.
+    check_free_space(info, models_dir, free_fn)?;
     let (tmp, tmp_file) = create_tmp_file(&dest_dir, file_name)?;
 
     let result = download_to_tmp(info, tmp_file, progress);
@@ -1077,6 +1203,100 @@ mod tests {
             other => panic!("expected Extract error, got {other:?}"),
         }
         assert!(models_dir.join("present.txt").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn synthetic_tar_info() -> ModelInfo {
+        static FILES: &[ModelFile] = &[
+            ModelFile {
+                path: "a.bin",
+                bytes: 1_200,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            },
+            ModelFile {
+                path: "b.bin",
+                bytes: 800,
+                sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+            },
+        ];
+        ModelInfo {
+            name: "synthetic-tar-guard",
+            kind: ModelKind::Stt,
+            url: "https://example.invalid/synthetic.tar.bz2",
+            sha256: "2222222222222222222222222222222222222222222222222222222222222222",
+            bytes: 1_000,
+            files: FILES,
+        }
+    }
+
+    #[test]
+    fn required_free_bytes_applies_margin_to_peak_usage() {
+        // Tar peak: 1000-byte tarball held while 2000 bytes extract;
+        // ceil(1.25 * 3000) = 3750.
+        let tar = synthetic_tar_info();
+        assert_eq!(required_free_bytes(&tar), 3_750);
+        // Registry tar entry: whisper-tiny tarball 118_071_777 plus its
+        // recorded installed files.
+        let whisper = get("sherpa-whisper-tiny-en").unwrap();
+        assert_eq!(required_free_bytes(whisper), 277_123_710);
+        // Single file: ceil(1.25 * 2_313_101) = 2_891_377 (temp is
+        // renamed into place, so there is no second full copy).
+        let vad = get("sherpa-silero-vad-v5").unwrap();
+        assert_eq!(required_free_bytes(vad), 2_891_377);
+    }
+
+    #[test]
+    fn download_refuses_when_free_space_is_below_required() {
+        // One byte short of the 3750-byte requirement: refuse before
+        // any temp file or network traffic (the URL is unroutable, so
+        // reaching the network would fail differently and slower).
+        let info = synthetic_tar_info();
+        let dir = temp_dir("guard-refuse");
+        let err = download_inner(info, &dir, false, &mut |_, _| {}, &|_| Ok(3_749)).unwrap_err();
+        let msg = err.to_string();
+        match err {
+            ModelError::InsufficientSpace {
+                name,
+                needed,
+                available,
+                models_dir,
+            } => {
+                assert_eq!(name, "synthetic-tar-guard");
+                assert_eq!(needed, 3_750);
+                assert_eq!(available, 3_749);
+                assert!(models_dir.contains("guard-refuse"), "{models_dir}");
+            }
+            other => panic!("expected InsufficientSpace, got {other:?}"),
+        }
+        assert!(
+            msg.contains("3750"),
+            "error must name the requirement: {msg}"
+        );
+        assert!(msg.contains("3749"), "error must name the available: {msg}");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "refusal must write nothing"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_free_space_passes_at_exactly_the_required_space() {
+        let info = synthetic_tar_info();
+        let dir = temp_dir("guard-exact");
+        check_free_space(&info, &dir, &|_| Ok(3_750)).unwrap();
+        check_free_space(&info, &dir, &|_| Ok(3_751)).unwrap();
+        assert!(check_free_space(&info, &dir, &|_| Ok(0)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_bytes_reports_the_real_filesystem() {
+        let dir = temp_dir("guard-real");
+        let free = free_bytes(&dir).unwrap();
+        assert!(free > 0, "temp filesystem must report free bytes, got 0");
         let _ = fs::remove_dir_all(&dir);
     }
 

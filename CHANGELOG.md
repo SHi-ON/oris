@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request avoids lazy-init latency. Off by default; warmup failures
   warn and do not block startup.
 
+### Fixed
+
+- Model downloads now refuse to start when the models filesystem has
+  less free space than the install needs (artifact plus extracted
+  files, with a 1.25x margin), instead of filling the disk mid-download
+  or mid-extraction.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
