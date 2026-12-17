@@ -8,7 +8,20 @@ mod serve;
 
 /// Speech-to-text and text-to-speech server that runs entirely on CPU.
 #[derive(Parser)]
-#[command(name = "oris", version, about)]
+#[cfg(feature = "nspeech")]
+#[command(
+    name = "oris",
+    version,
+    long_version = "0.1.0 (engines: sherpa, nspeech)",
+    about
+)]
+#[cfg(not(feature = "nspeech"))]
+#[command(
+    name = "oris",
+    version,
+    long_version = "0.1.0 (engines: sherpa)",
+    about
+)]
 struct Cli {
     /// Directory holding downloaded models (env ORIS_MODELS_DIR, default ./models).
     #[arg(long, value_name = "DIR", global = true)]
@@ -68,5 +81,31 @@ fn main() {
             let _ = Cli::command().print_help();
             println!();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::Cli;
+
+    #[test]
+    fn serve_port_zero_is_rejected_at_parse() {
+        let err = Cli::try_parse_from(["oris", "serve", "--port", "0"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+    }
+
+    #[test]
+    fn bench_server_port_zero_is_rejected_at_parse() {
+        let err = Cli::try_parse_from(["oris", "bench", "server", "--port", "0"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+    }
+
+    #[test]
+    fn serve_port_in_range_parses() {
+        assert!(Cli::try_parse_from(["oris", "serve", "--port", "18080"]).is_ok());
+        assert!(Cli::try_parse_from(["oris", "serve", "--port", "65535"]).is_ok());
+        assert!(Cli::try_parse_from(["oris", "serve", "--port", "65536"]).is_err());
     }
 }

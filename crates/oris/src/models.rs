@@ -9,7 +9,7 @@ use oris_core::models::{ModelInfo, REGISTRY};
 #[derive(Args)]
 pub struct ModelsArgs {
     #[command(subcommand)]
-    pub command: ModelsCommand,
+    pub command: Option<ModelsCommand>,
 }
 
 #[derive(Subcommand)]
@@ -38,21 +38,31 @@ pub enum ModelsCommand {
 pub fn run(args: ModelsArgs, models_dir: Option<PathBuf>) -> Result<(), String> {
     let dir = resolve_models_dir(models_dir);
     match args.command {
-        ModelsCommand::List => {
+        None => {
+            print_models_help();
+            Ok(())
+        }
+        Some(ModelsCommand::List) => {
             print!("{}", format_list(REGISTRY, &dir));
             Ok(())
         }
-        ModelsCommand::Download {
+        Some(ModelsCommand::Download {
             names,
             all,
             offline,
-        } => download_all(&names, all, offline, &dir),
-        ModelsCommand::Path { name } => {
+        }) => download_all(&names, all, offline, &dir),
+        Some(ModelsCommand::Path { name }) => {
             let info = lookup(&name)?;
             println!("{}", model_path(info, &dir).display());
             Ok(())
         }
     }
+}
+
+fn print_models_help() {
+    let cmd = <ModelsArgs as clap::Args>::augment_args(clap::Command::new("models"));
+    let _ = cmd.print_help();
+    println!();
 }
 
 fn resolve_models_dir(explicit: Option<PathBuf>) -> PathBuf {

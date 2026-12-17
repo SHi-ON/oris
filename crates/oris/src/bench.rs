@@ -49,7 +49,7 @@ pub enum KindArg {
 #[derive(Debug, Args)]
 pub struct BenchArgs {
     #[command(subcommand)]
-    pub command: BenchCommand,
+    pub command: Option<BenchCommand>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -63,7 +63,15 @@ pub enum BenchCommand {
 #[derive(Debug, Args)]
 struct CommonBenchArgs {
     /// Inference backend.
+    #[cfg(feature = "nspeech")]
     #[arg(long, value_enum, default_value_t = EngineArg::Sherpa)]
+    #[cfg(not(feature = "nspeech"))]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = EngineArg::Sherpa,
+        help = "Inference backend. (nspeech requires a build with --features nspeech)"
+    )]
     engine: EngineArg,
     /// Which directions to measure.
     #[arg(long, value_enum, default_value_t = KindArg::Both)]
@@ -106,8 +114,12 @@ pub struct ServerBenchArgs {
     /// Duration of each concurrency window, in seconds.
     #[arg(long, default_value_t = 30)]
     window_secs: u64,
-    /// Port for the spawned `oris serve` child.
-    #[arg(long, default_value_t = 18080)]
+    /// TCP port to listen on (1-65535) for the spawned `oris serve` child.
+    #[arg(
+        long,
+        default_value_t = 18080,
+        value_parser = clap::value_parser!(u16).range(1..=65535)
+    )]
     port: u16,
 }
 
@@ -143,12 +155,16 @@ struct BenchParams {
 pub fn run(args: BenchArgs, models_dir: Option<PathBuf>) -> Result<(), String> {
     let models_dir = resolve_models_dir(models_dir);
     let (report, out) = match args.command {
-        BenchCommand::Engine(args) => {
+        None => {
+            print_bench_help();
+            return Ok(());
+        }
+        Some(BenchCommand::Engine(args)) => {
             let params = params_from(args.common, &args.threads, Vec::new(), 0, 0)?;
             let out = params.out.clone();
             (run_engine(&params, &models_dir)?, out)
         }
-        BenchCommand::Server(args) => {
+        Some(BenchCommand::Server(args)) => {
             let concurrency = parse_u32_list(&args.concurrency, "--concurrency")?;
             let params = params_from(
                 args.common,
@@ -162,6 +178,12 @@ pub fn run(args: BenchArgs, models_dir: Option<PathBuf>) -> Result<(), String> {
         }
     };
     finish_named(&report, out)
+}
+
+fn print_bench_help() {
+    let cmd = <BenchArgs as clap::Args>::augment_args(clap::Command::new("bench"));
+    let _ = cmd.print_help();
+    println!();
 }
 
 fn params_from(

@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -49,12 +50,25 @@ pub enum EngineArg {
 #[derive(Debug, Args)]
 pub struct ServeArgs {
     /// Inference backend.
+    #[cfg(feature = "nspeech")]
     #[arg(long, value_enum, default_value_t = EngineArg::Sherpa)]
+    #[cfg(not(feature = "nspeech"))]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = EngineArg::Sherpa,
+        help = "Inference backend. (nspeech requires a build with --features nspeech)"
+    )]
     pub engine: EngineArg,
     /// Address to bind. Loopback by default; non-loopback warns (no auth).
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
-    #[arg(long, default_value_t = 18080)]
+    /// TCP port to listen on (1-65535).
+    #[arg(
+        long,
+        default_value_t = 18080,
+        value_parser = clap::value_parser!(u16).range(1..=65535)
+    )]
     pub port: u16,
     /// Engine thread count (positive).
     #[arg(long, default_value_t = 4)]
@@ -62,10 +76,10 @@ pub struct ServeArgs {
     /// Default TTS voice when a speech request omits `voice`.
     #[arg(long)]
     pub voice: Option<String>,
-    /// Custom STT model selection (not supported; see `run`).
+    /// Custom STT model selection (not supported in v0.1.0; oris always loads the registry models from --models-dir).
     #[arg(long)]
     pub stt_model: Option<String>,
-    /// Custom TTS model selection (not supported; see `run`).
+    /// Custom TTS model selection (not supported in v0.1.0; oris always loads the registry models from --models-dir).
     #[arg(long)]
     pub tts_model: Option<String>,
 }
@@ -330,6 +344,12 @@ fn decode_wav(bytes: &[u8]) -> Result<Audio16kMono, ApiError> {
         .map(|s| s.map(|v| f32::from(v) / 32_768.0))
         .collect::<Result<_, _>>()
         .map_err(|e| ApiError::invalid_audio(format!("invalid WAV samples: {e}")))?;
+    if samples.is_empty() {
+        return Err(ApiError::invalid_audio("invalid WAV: no audio samples"));
+    }
+    if samples.len() < 1600 {
+        return Err(ApiError::invalid_audio("invalid WAV: audio too short"));
+    }
     Ok(Audio16kMono { samples })
 }
 
@@ -623,9 +643,14 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
                 .to_string(),
         );
     }
-    let models_dir = models_dir
-        .or_else(|| std::env::var_os("ORIS_MODELS_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("./models"));
+    #[cfg(not(feature = "nspeech"))]
+    if args.engine == EngineArg::Nspeech {
+        return Err("engine `nspeech` is not available in this build (501); \
+             rebuild with `--features nspeech` \
+             (`cargo build --release --features nspeech`)"
+            .to_string());
+    }
+    let models_dir = resolve_models_dir(models_dir);
 
     if !is_loopback_host(&args.host) {
         eprintln!(
@@ -661,14 +686,32 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
         .map_err(|e| format!("binding {addr}: {e}"))?;
     eprintln!("oris serve: listening on http://{addr} (ready)");
 
-    axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            ready.store(false, Ordering::SeqCst);
-            eprintln!("oris serve: shutdown signal received, shutting down");
-        })
-        .await
-        .map_err(|e| format!("serving: {e}"))
+    let serving = axum::serve(listener, build_router(state)).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        ready.store(false, Ordering::SeqCst);
+        eprintln!("oris serve: shutdown signal received, shutting down");
+    });
+    // Bound the graceful drain: idle exits stay prompt, but a stuck
+    // connection must not hold the process open forever.
+    match tokio::time::timeout(Duration::from_secs(30), serving).await {
+        Ok(result) => result.map_err(|e| format!("serving: {e}")),
+        Err(_) => {
+            eprintln!("oris serve: shutdown timeout; forcing exit");
+            std::process::exit(0);
+        }
+    }
+}
+
+/// Resolve the models directory: CLI flag > `ORIS_MODELS_DIR` (an empty
+/// value counts as unset) > `./models`.
+fn resolve_models_dir(explicit: Option<PathBuf>) -> PathBuf {
+    resolve_models_dir_from(explicit, std::env::var_os("ORIS_MODELS_DIR"))
+}
+
+fn resolve_models_dir_from(explicit: Option<PathBuf>, env: Option<std::ffi::OsString>) -> PathBuf {
+    explicit
+        .or_else(|| env.filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("./models"))
 }
 
 /// Resolve on Ctrl-C, and on SIGTERM where the platform has it.
@@ -1101,6 +1144,37 @@ mod tests {
         let msg = v["error"]["message"].as_str().unwrap();
         assert!(msg.contains("8000"), "message must name actual rate: {msg}");
         assert!(msg.contains("mono"), "message must name channels: {msg}");
+    }
+
+    #[tokio::test]
+    async fn transcribe_empty_and_short_wav_rejected_400() {
+        for (frames, want) in [(0usize, "no audio samples"), (1599, "audio too short")] {
+            let (boundary, body) = multipart_wav(&wav_bytes(16_000, 1, frames));
+            let (status, _, resp) = send(router(true), transcribe_request(&boundary, body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "frames={frames}");
+            let v: Value = serde_json::from_slice(&resp).unwrap();
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.contains(want), "frames={frames}: {msg}");
+        }
+    }
+
+    #[test]
+    fn models_dir_empty_env_is_unset() {
+        assert_eq!(
+            resolve_models_dir_from(None, Some(std::ffi::OsString::new())),
+            PathBuf::from("./models")
+        );
+        assert_eq!(
+            resolve_models_dir_from(None, Some(std::ffi::OsString::from("/env"))),
+            PathBuf::from("/env")
+        );
+        assert_eq!(
+            resolve_models_dir_from(
+                Some(PathBuf::from("/flag")),
+                Some(std::ffi::OsString::new())
+            ),
+            PathBuf::from("/flag")
+        );
     }
 
     fn speech_request(payload: Value) -> Request<Body> {
