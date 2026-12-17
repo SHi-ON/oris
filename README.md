@@ -53,7 +53,11 @@ curl -X POST http://127.0.0.1:18080/v1/audio/speech \
   --output hello.wav
 ```
 
-The speech request accepts an optional `voice` (see the voices list)
+The speech request accepts an optional `voice` (see the voices list;
+OpenAI-style names `alloy`, `echo`, `fable`, `onyx`, `nova`,
+`shimmer`, and `af_alloy` are also accepted and mapped to a canonical
+voice — sherpa by closest gender/region, nspeech always to
+`af_heart`)
 and `response_format` of `wav` or `pcm`. The transcription endpoint
 expects a 16 kHz mono WAV upload in the `file` field and returns JSON
 with a `text` field. `GET /v1/capabilities` reports the engine, voices,

@@ -157,15 +157,26 @@ pub(crate) fn check_language(language: Option<&str>) -> Result<(), EngineError> 
     }
 }
 
+/// Resolve a requested voice to the single canonical voice.
+/// OpenAI-style aliases ([`oris_core::OPENAI_VOICE_ALIASES`]) all map
+/// to `af_heart`, the only voice this engine offers; the voices list
+/// stays canonical-only.
 #[cfg(any(feature = "nspeech", test))]
-fn check_voice(voice: &str) -> Result<(), EngineError> {
-    if voice == VOICE_AF_HEART {
-        Ok(())
+fn resolve_voice(voice: &str) -> Result<&'static str, EngineError> {
+    if voice == VOICE_AF_HEART || oris_core::is_openai_voice_alias(voice) {
+        Ok(VOICE_AF_HEART)
     } else {
         Err(EngineError::UnknownVoice(format!(
-            "unknown voice {voice:?}: nspeech engine offers [{VOICE_AF_HEART}]"
+            "unknown voice {voice:?}: nspeech engine offers [{VOICE_AF_HEART}]; \
+             OpenAI voice aliases also accepted: {} (mapped to {VOICE_AF_HEART})",
+            oris_core::OPENAI_VOICE_ALIASES.join(", ")
         )))
     }
+}
+
+#[cfg(any(feature = "nspeech", test))]
+fn check_voice(voice: &str) -> Result<(), EngineError> {
+    resolve_voice(voice).map(|_| ())
 }
 
 /// NSpeech engine (Moonshine STT + Kokoro TTS). Without the `nspeech`
@@ -430,11 +441,18 @@ mod tests {
     }
 
     #[test]
-    fn only_af_heart_voice_is_accepted() {
+    fn only_af_heart_and_openai_aliases_are_accepted() {
         assert!(check_voice(VOICE_AF_HEART).is_ok());
-        for voice in ["", "af_bella", "AF_HEART", "no-such-voice"] {
+        for alias in oris_core::OPENAI_VOICE_ALIASES {
+            assert_eq!(resolve_voice(alias).unwrap(), VOICE_AF_HEART, "{alias}");
+        }
+        for voice in ["", "af_bella", "AF_HEART", "ALLOY", "no-such-voice"] {
             let err = check_voice(voice).expect_err("must fail");
             assert!(matches!(err, EngineError::UnknownVoice(_)), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains(VOICE_AF_HEART), "{msg}");
+            assert!(msg.contains("alloy"), "{msg}");
+            assert!(msg.contains("af_alloy"), "{msg}");
         }
     }
 

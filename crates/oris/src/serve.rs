@@ -289,6 +289,9 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Canonical voices only: OpenAI-style aliases (`alloy`, `echo`, …)
+/// are resolved by each engine at synthesis time and deliberately
+/// not listed here, so the list matches voices the engine reports.
 fn voices_json(state: &AppState) -> Value {
     Value::Array(
         state

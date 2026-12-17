@@ -16,7 +16,11 @@
 //! proven in testing (`af_bella` = sid 1, 24 kHz, 11 speakers)
 //! for sids 0..=10, and stable generated ids `voice-<sid>` beyond
 //! that. `voice-<sid>` is also accepted as an alias for any sid in
-//! `synthesize`. Unknown voices return [`EngineError::UnknownVoice`].
+//! `synthesize`, as are OpenAI-style voice names (`alloy`, `echo`,
+//! `fable`, `onyx`, `nova`, `shimmer`, `af_alloy`) mapped to
+//! canonical voices (see `OPENAI_ALIASES`); the voices list stays
+//! canonical-only. Unknown voices return
+//! [`EngineError::UnknownVoice`] listing canonical voices and aliases.
 //!
 //! This is the TTS half only: `transcribe` returns
 //! [`EngineError::Unsupported`]. The integrated
@@ -27,8 +31,8 @@
 use std::path::{Path, PathBuf};
 
 use oris_core::{
-    Audio16kMono, Engine, EngineError, EngineInfo, SynthAudio, SynthOpts, TranscribeOpts,
-    Transcript, VoiceInfo,
+    Audio16kMono, Engine, EngineError, EngineInfo, OPENAI_VOICE_ALIASES, SynthAudio, SynthOpts,
+    TranscribeOpts, Transcript, VoiceInfo,
 };
 use sherpa_onnx::{
     GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsKokoroModelConfig,
@@ -56,6 +60,21 @@ const KOKORO_DIR_CANDIDATES: [&str; 4] = [
     "kokoro-int8-en-v0_19",
     "kokoro-int8-en",
     "sherpa-kokoro-int8-en-v0_19",
+];
+
+/// OpenAI-style aliases mapped to canonical Kokoro v0.19 voices.
+/// `alloy`/`af_alloy` are handled dynamically in
+/// [`openai_alias_canonical`]; the rest use this fixed table
+/// (gender/region closest matches in the 11-voice list):
+/// echo (US male) -> am_michael, fable (British) -> bm_george,
+/// onyx (deep US male) -> am_adam, nova (US female) -> af_sarah,
+/// shimmer (US female) -> af_sky.
+const OPENAI_ALIASES: [(&str, &str); 5] = [
+    ("echo", "am_michael"),
+    ("fable", "bm_george"),
+    ("onyx", "am_adam"),
+    ("nova", "af_sarah"),
+    ("shimmer", "af_sky"),
 ];
 
 const KOKORO_FILES: [&str; 3] = ["model.int8.onnx", "voices.bin", "tokens.txt"];
@@ -272,18 +291,48 @@ fn voice_infos(num_speakers: i32) -> Vec<VoiceInfo> {
         .collect()
 }
 
+/// Canonical voice for an OpenAI-style alias, if `voice` is one
+/// (`alloy`/`af_alloy` -> `af_alloy` when the model offers it, else
+/// the first `af_*` voice in range).
+fn openai_alias_canonical(voice: &str, num_speakers: i32) -> Option<String> {
+    if matches!(voice, "alloy" | "af_alloy") {
+        let infos = voice_infos(num_speakers);
+        return infos
+            .iter()
+            .find(|v| v.id == "af_alloy")
+            .or_else(|| infos.iter().find(|v| v.id.starts_with("af_")))
+            .map(|v| v.id.clone());
+    }
+    OPENAI_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == voice)
+        .map(|(_, canonical)| (*canonical).to_string())
+}
+
 /// Map a voice id to a sherpa speaker id. Accepts the pinned v0.19
-/// names and `voice-<sid>` aliases for any sid in range.
+/// names, `voice-<sid>` for any sid in range, and OpenAI-style
+/// aliases ([`OPENAI_VOICE_ALIASES`]) resolved via
+/// [`openai_alias_canonical`].
 fn voice_id_to_sid(voice: &str, num_speakers: i32) -> Result<i32, EngineError> {
     let unknown = || {
         EngineError::UnknownVoice(format!(
-            "{voice:?}; available: {}",
+            "{voice:?}; available: {}; OpenAI voice aliases also accepted: {} \
+             (mapped to a canonical voice)",
             voice_infos(num_speakers)
                 .iter()
                 .map(|v| v.id.as_str())
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            OPENAI_VOICE_ALIASES.join(", ")
         ))
+    };
+    let canonical;
+    let voice = match openai_alias_canonical(voice, num_speakers) {
+        Some(mapped) => {
+            canonical = mapped;
+            canonical.as_str()
+        }
+        None => voice,
     };
     if let Some(rest) = voice.strip_prefix("voice-") {
         return match rest.parse::<i32>() {
@@ -394,6 +443,34 @@ mod tests {
         // Known name beyond the model's speaker count is still unknown.
         let err = voice_id_to_sid("af_bella", 1).unwrap_err();
         assert!(matches!(err, EngineError::UnknownVoice(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn openai_aliases_resolve_to_canonical_sids() {
+        // af_alloy is absent from the v0.19 list, so alloy/af_alloy
+        // take the first af_* voice (af_bella, sid 1).
+        assert_eq!(voice_id_to_sid("alloy", 11).unwrap(), 1);
+        assert_eq!(voice_id_to_sid("af_alloy", 11).unwrap(), 1);
+        assert_eq!(voice_id_to_sid("echo", 11).unwrap(), 6); // am_michael
+        assert_eq!(voice_id_to_sid("fable", 11).unwrap(), 9); // bm_george
+        assert_eq!(voice_id_to_sid("onyx", 11).unwrap(), 5); // am_adam
+        assert_eq!(voice_id_to_sid("nova", 11).unwrap(), 3); // af_sarah
+        assert_eq!(voice_id_to_sid("shimmer", 11).unwrap(), 4); // af_sky
+        // Alias whose canonical target is out of range stays unknown,
+        // and the error names canonical voices plus the aliases.
+        let err = voice_id_to_sid("echo", 2).unwrap_err();
+        let EngineError::UnknownVoice(msg) = &err else {
+            panic!("expected UnknownVoice, got {err:?}");
+        };
+        assert!(msg.contains("available:"), "{msg}");
+        assert!(msg.contains("alloy"), "{msg}");
+        assert!(msg.contains("af_alloy"), "{msg}");
+        let err = voice_id_to_sid("no-such-voice", 11).unwrap_err();
+        let EngineError::UnknownVoice(msg) = &err else {
+            panic!("expected UnknownVoice, got {err:?}");
+        };
+        assert!(msg.contains("af_bella"), "{msg}");
+        assert!(msg.contains("shimmer"), "{msg}");
     }
 
     #[test]

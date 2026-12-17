@@ -98,6 +98,22 @@ pub struct VoiceInfo {
     pub name: String,
 }
 
+/// OpenAI-style voice names accepted as aliases by every TTS engine
+/// at synthesis time, in addition to the engine's canonical voices.
+/// `af_alloy` is the speech-to-speech default name clients send.
+/// Each backend maps these to its own canonical voice(s); the voices
+/// list endpoint stays canonical-only, so clients asking for an
+/// OpenAI name get audio instead of an unknown-voice error.
+pub const OPENAI_VOICE_ALIASES: [&str; 7] = [
+    "alloy", "echo", "fable", "onyx", "nova", "shimmer", "af_alloy",
+];
+
+/// Whether `voice` is an OpenAI-style alias (see
+/// [`OPENAI_VOICE_ALIASES`]).
+pub fn is_openai_voice_alias(voice: &str) -> bool {
+    OPENAI_VOICE_ALIASES.contains(&voice)
+}
+
 /// Options for one streaming STT session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamSttOpts {
