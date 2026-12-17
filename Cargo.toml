@@ -11,9 +11,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/SHi-ON/oris"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
-oris-core = { path = "crates/oris-core" }
-oris-sherpa = { path = "crates/oris-sherpa" }
-oris-nspeech = { path = "crates/oris-nspeech" }
+oris-core = { version = "0.1.0", path = "crates/oris-core" }
+oris-sherpa = { version = "0.1.0", path = "crates/oris-sherpa" }
+oris-nspeech = { version = "0.1.0", path = "crates/oris-nspeech" }

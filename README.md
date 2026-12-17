@@ -66,8 +66,8 @@ The binary provides three subcommands:
 ## Benchmarks
 
 The full results, host description, and measurement protocol are in
-[docs/benchmarks.md](docs/benchmarks.md), computed from the raw JSON
-files in [`benches/results/`](benches/results/). Headline numbers from
+[docs/benchmarks.md](https://github.com/SHi-ON/oris/blob/main/docs/benchmarks.md), computed from the raw JSON
+files in [`benches/results/`](https://github.com/SHi-ON/oris/tree/main/benches/results). Headline numbers from
 that run (AMD Ryzen 5 3600X, 12 logical CPUs, shared host):
 
 - Speech-to-text with the `sherpa` engine at 4 threads: RTF p50 0.0703,
@@ -79,7 +79,7 @@ that run (AMD Ryzen 5 3600X, 12 logical CPUs, shared host):
   latency (for example 39.3 ms on a 458.5 ms sherpa speech-to-text
   server mean).
 
-See [docs/benchmarks.md](docs/benchmarks.md) for thread sweeps, server
+See [docs/benchmarks.md](https://github.com/SHi-ON/oris/blob/main/docs/benchmarks.md) for thread sweeps, server
 overhead, concurrency throughput, and the shared-host caveats that
 apply to these numbers.
 
@@ -106,4 +106,4 @@ by `oris models path <name>`, or download only the `sherpa` models.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/SHi-ON/oris/blob/main/LICENSE).

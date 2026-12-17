@@ -3,9 +3,14 @@ name = "oris-sherpa"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "On-device CPU speech-to-text and text-to-speech engine adapter for Oris, providing combined and one-sided engines"
+repository.workspace = true
+documentation = "https://docs.rs/oris-sherpa"
+keywords = ["speech-to-text", "text-to-speech", "audio", "speech"]
+categories = ["multimedia::audio"]
 
 [dependencies]
-oris-core = { path = "../oris-core" }
+oris-core.workspace = true
 sherpa-onnx = "=2.0.4"
 
 [dev-dependencies]

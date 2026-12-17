@@ -3,6 +3,11 @@ name = "oris-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Shared engine trait, audio types, and verified model registry for on-device CPU speech-to-text and text-to-speech"
+repository.workspace = true
+documentation = "https://docs.rs/oris-core"
+keywords = ["speech-to-text", "text-to-speech", "audio", "speech"]
+categories = ["multimedia::audio"]
 
 [dependencies]
 bzip2 = "0.5"

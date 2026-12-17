@@ -3,12 +3,21 @@ name = "oris-nspeech"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "On-device CPU speech-to-text and text-to-speech engine adapter for Oris, built behind a feature flag"
+repository.workspace = true
+documentation = "https://docs.rs/oris-nspeech"
+keywords = ["speech-to-text", "text-to-speech", "audio", "speech"]
+categories = ["multimedia::audio"]
+# Not publishable while the optional `speech` dependency below is git-only:
+# crates.io rejects git dependencies. Remove this line once that dependency
+# is available from crates.io.
+publish = false
 
 [features]
 nspeech = ["dep:speech", "dep:rayon"]
 
 [dependencies]
-oris-core = { path = "../oris-core" }
+oris-core.workspace = true
 rayon = { version = "1", optional = true }
 speech = { git = "https://github.com/dropbox/nspeech", rev = "ffce1c15389e25df6de0bba7417643271979b8bd", package = "speech", optional = true }
 

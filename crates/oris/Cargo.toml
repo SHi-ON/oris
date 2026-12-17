@@ -3,6 +3,11 @@ name = "oris"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "On-device CPU speech-to-text and text-to-speech HTTP server with model management and built-in benchmarks"
+repository.workspace = true
+documentation = "https://docs.rs/oris"
+keywords = ["speech-to-text", "text-to-speech", "audio", "speech"]
+categories = ["multimedia::audio", "command-line-utilities"]
 
 [[bin]]
 name = "oris"
