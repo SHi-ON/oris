@@ -81,6 +81,22 @@ The binary provides three subcommands:
 - `oris models` — list, download, and locate speech models.
 - `oris bench` — benchmark speech engines and the HTTP server.
 
+## Request logging
+
+Per-request latency logging is off by default. Enable it with
+`ORIS_LOG_REQUESTS=1` (also `true`/`on`/`yes`) when starting the
+server; each request then writes one line to stderr:
+
+```text
+request method=GET path=/v1/audio/voices status=200 elapsed_ms=1.23 bytes_in=- bytes_out=87
+```
+
+Only the path is logged, never the query string. `bytes_in` is the
+request `Content-Length` and `bytes_out` the response length
+(header, or the body's known exact length); unknown lengths
+(chunked/streaming) are `-`. `/health` probes are excluded unless
+`ORIS_LOG_HEALTH_REQUESTS=1` is also set.
+
 ## Benchmarks
 
 The full results, host description, and measurement protocol are in

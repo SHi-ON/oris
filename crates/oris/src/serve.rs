@@ -1889,8 +1889,21 @@ async fn stream_transcriptions(
 
 /// Build the HTTP router. The 50 MiB body limit applies to every route;
 /// keep the router free of a bound socket so tests can drive it with
-/// `tower::ServiceExt::oneshot`.
+/// `tower::ServiceExt::oneshot`. Request logging follows the
+/// environment (`ORIS_LOG_REQUESTS`, see `request_log`); off by default.
+/// (`run` uses [`build_router_with_request_log`] directly so it can
+/// announce the resolved config; this wrapper is for tests/embedders.)
+#[allow(dead_code)]
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_request_log(state, crate::request_log::RequestLogConfig::from_env())
+}
+
+/// Build the HTTP router with an explicit request-logging config
+/// (tests inject a capturing sink; `run` passes the env-resolved one).
+pub fn build_router_with_request_log(
+    state: AppState,
+    request_log: crate::request_log::RequestLogConfig,
+) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/health/ready", get(ready))
@@ -1906,6 +1919,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/audio/speech", post(speech))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            request_log,
+            crate::request_log::log_request,
+        ))
         .with_state(state)
 }
 
@@ -2438,11 +2455,25 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
         .map_err(|e| format!("binding {addr}: {e}"))?;
     eprintln!("oris serve: listening on http://{addr} (ready)");
 
-    let serving = axum::serve(listener, build_router(state)).with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        ready.store(false, Ordering::SeqCst);
-        eprintln!("oris serve: shutdown signal received, shutting down");
-    });
+    let request_log = crate::request_log::RequestLogConfig::from_env();
+    if request_log.enabled {
+        eprintln!(
+            "oris serve: request logging enabled ({}){}",
+            crate::request_log::LOG_REQUESTS_ENV,
+            if request_log.include_health {
+                " including /health probes"
+            } else {
+                " (health probes excluded)"
+            }
+        );
+    }
+
+    let serving = axum::serve(listener, build_router_with_request_log(state, request_log))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            ready.store(false, Ordering::SeqCst);
+            eprintln!("oris serve: shutdown signal received, shutting down");
+        });
     // Bound the graceful drain: idle exits stay prompt, but a stuck
     // connection must not hold the process open forever.
     match tokio::time::timeout(Duration::from_secs(30), serving).await {
@@ -2977,6 +3008,43 @@ mod tests {
         .expect_err("download failure must surface");
         assert!(err.contains("sherpa-whisper-tiny-en"), "{err}");
         assert!(err.contains("404"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn request_log_middleware_wires_into_build_router() {
+        use std::sync::Mutex;
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&lines);
+        let config = crate::request_log::RequestLogConfig::new(
+            true,
+            false,
+            Arc::new(move |line| captured.lock().unwrap().push(line)),
+        );
+        let app = build_router_with_request_log(stub_state(), config);
+        let (status, _, _) = send(
+            app.clone(),
+            Request::builder()
+                .uri("/v1/audio/voices?token=secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Health probe: served, but not logged.
+        let (status, _, _) = send(
+            app,
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("path=/v1/audio/voices"), "{}", lines[0]);
+        assert!(lines[0].contains("status=200"), "{}", lines[0]);
+        assert!(!lines[0].contains("secret"), "{}", lines[0]);
     }
 
     /// Drive `req` through the router; returns (status, headers, body).

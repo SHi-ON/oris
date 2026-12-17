@@ -5,6 +5,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 mod bench;
 mod config;
 mod models;
+mod request_log;
 mod serve;
 
 /// Speech-to-text and text-to-speech server that runs entirely on CPU.
