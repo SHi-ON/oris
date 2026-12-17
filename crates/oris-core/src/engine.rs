@@ -75,11 +75,65 @@ pub struct VoiceInfo {
     pub name: String,
 }
 
+/// Options for one streaming STT session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSttOpts {
+    pub language: Option<String>,
+    /// Backend-mapped silence before a segment is finalized (ms).
+    pub endpoint_silence_ms: u32,
+    /// Cap on one segment's duration (ms); adapters that cannot honor
+    /// it ignore it rather than error.
+    pub max_segment_ms: u32,
+}
+
+impl Default for StreamSttOpts {
+    fn default() -> Self {
+        Self {
+            language: None,
+            endpoint_silence_ms: 1200,
+            max_segment_ms: 55_000,
+        }
+    }
+}
+
+/// One event from a streaming STT session. `text` is always the full
+/// current text of the segment, never a delta. `segment` is 1-based;
+/// `start_ms`/`end_ms` are session-relative audio-clock times.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    Partial {
+        text: String,
+        segment: u32,
+        start_ms: u64,
+        end_ms: u64,
+    },
+    Final {
+        text: String,
+        segment: u32,
+        start_ms: u64,
+        end_ms: u64,
+    },
+}
+
+/// One live streaming STT session. Owns all per-session recognizer
+/// state and is driven from a single blocking thread. `push` takes
+/// f32 mono 16 kHz samples (the wire conversion is the caller's job)
+/// and returns any events the chunk produced; `finish` flushes the
+/// current segment and is called exactly once on stop.
+pub trait StreamingSttSession: Send {
+    fn push(&mut self, samples: &[f32]) -> Result<Vec<StreamEvent>, EngineError>;
+    fn finish(&mut self) -> Result<Vec<StreamEvent>, EngineError>;
+}
+
 /// Speech-to-text / text-to-speech engine.
 ///
 /// Implementations are shared across request threads (created once at
 /// startup); each call is self-contained and any per-request state lives
 /// inside the call. Implementations must be `Send + Sync`.
+///
+/// Streaming STT is additive: [`Engine::start_stt_stream`] has a default
+/// that returns [`EngineError::Unsupported`], so existing implementations
+/// and test stubs compile unchanged until their backend implements it.
 pub trait Engine: Send + Sync {
     fn name(&self) -> &str;
     fn info(&self) -> EngineInfo;
@@ -95,6 +149,18 @@ pub trait Engine: Send + Sync {
         voice: &str,
         opts: &SynthOpts,
     ) -> Result<SynthAudio, EngineError>;
+
+    /// Start one streaming STT session. Backends without a streaming
+    /// model keep this default and report
+    /// [`EngineError::Unsupported`].
+    fn start_stt_stream(
+        &self,
+        _opts: &StreamSttOpts,
+    ) -> Result<Box<dyn StreamingSttSession>, EngineError> {
+        Err(EngineError::Unsupported(
+            "streaming STT is not available on this engine".into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +198,21 @@ mod tests {
         ) -> Result<SynthAudio, EngineError> {
             Err(EngineError::Unsupported("stub".into()))
         }
+    }
+
+    #[test]
+    fn start_stt_stream_defaults_to_unsupported() {
+        let engine: Box<dyn Engine> = Box::new(Stub);
+        let err = engine
+            .start_stt_stream(&StreamSttOpts::default())
+            .err()
+            .expect("default streaming must be unsupported");
+        assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+
+        let opts = StreamSttOpts::default();
+        assert_eq!(opts.language, None);
+        assert_eq!(opts.endpoint_silence_ms, 1200);
+        assert_eq!(opts.max_segment_ms, 55_000);
     }
 
     #[test]

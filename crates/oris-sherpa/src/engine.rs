@@ -10,16 +10,18 @@
 use std::path::Path;
 
 use oris_core::{
-    Audio16kMono, Engine, EngineError, EngineInfo, SynthAudio, SynthOpts, TranscribeOpts,
-    Transcript, VoiceInfo,
+    Audio16kMono, Engine, EngineError, EngineInfo, StreamSttOpts, StreamingSttSession, SynthAudio,
+    SynthOpts, TranscribeOpts, Transcript, VoiceInfo,
 };
 
+use crate::streaming::SherpaStreamingStt;
 use crate::stt::SherpaStt;
 use crate::tts::SherpaTts;
 
 pub struct SherpaEngine {
     stt: Option<SherpaStt>,
     tts: Option<SherpaTts>,
+    streaming: Option<SherpaStreamingStt>,
 }
 
 impl SherpaEngine {
@@ -29,6 +31,7 @@ impl SherpaEngine {
         Ok(Self {
             stt: Some(SherpaStt::load(models_dir, threads)?),
             tts: Some(SherpaTts::load(models_dir, threads)?),
+            streaming: SherpaStreamingStt::load_optional(models_dir, threads)?,
         })
     }
 
@@ -37,6 +40,7 @@ impl SherpaEngine {
         Ok(Self {
             stt: Some(SherpaStt::load(models_dir, threads)?),
             tts: None,
+            streaming: SherpaStreamingStt::load_optional(models_dir, threads)?,
         })
     }
 
@@ -45,6 +49,7 @@ impl SherpaEngine {
         Ok(Self {
             stt: None,
             tts: Some(SherpaTts::load(models_dir, threads)?),
+            streaming: None,
         })
     }
 }
@@ -58,7 +63,7 @@ impl Engine for SherpaEngine {
         let mut info = EngineInfo {
             stt_sample_rate: 16_000,
             tts_sample_rate: None,
-            streaming_stt: false,
+            streaming_stt: self.streaming.is_some(),
         };
         if let Some(tts) = &self.tts {
             info.tts_sample_rate = tts.info().tts_sample_rate;
@@ -93,6 +98,21 @@ impl Engine for SherpaEngine {
             Some(tts) => tts.synthesize(text, voice, opts),
             None => Err(EngineError::Unsupported(
                 "SherpaEngine has no TTS model loaded".into(),
+            )),
+        }
+    }
+
+    fn start_stt_stream(
+        &self,
+        opts: &StreamSttOpts,
+    ) -> Result<Box<dyn StreamingSttSession>, EngineError> {
+        match &self.streaming {
+            Some(streaming) => Ok(Box::new(streaming.start_session(opts)?)),
+            None => Err(EngineError::Unsupported(
+                "sherpa streaming STT model is not loaded \
+                 (sherpa-onnx-streaming-zipformer-en-2023-06-26); \
+                 batch whisper STT remains available"
+                    .into(),
             )),
         }
     }

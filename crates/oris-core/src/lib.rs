@@ -5,7 +5,7 @@ pub mod engine;
 pub mod models;
 
 pub use engine::{
-    Audio16kMono, Engine, EngineError, EngineInfo, SynthAudio, SynthOpts, TranscribeOpts,
-    Transcript, VoiceInfo,
+    Audio16kMono, Engine, EngineError, EngineInfo, StreamEvent, StreamSttOpts, StreamingSttSession,
+    SynthAudio, SynthOpts, TranscribeOpts, Transcript, VoiceInfo,
 };
 pub use models::{ModelError, ModelFile, ModelInfo, ModelKind};
