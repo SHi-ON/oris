@@ -22,7 +22,7 @@ use axum::{
         rejection::JsonRejection,
         ws::{CloseFrame, Message, WebSocket},
     },
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -822,6 +822,166 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
 
 async fn list_voices(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "voices": voices_json(&state) }))
+}
+
+/// Embedded demo page served at `GET /`: a single self-contained
+/// HTML document (no external assets, no server-side state) driving
+/// the batch transcription, speech, and WebSocket streaming-STT
+/// routes of this same server.
+const DEMO_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Oris</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:44rem;padding:0 1rem}
+section{border:1px solid #ccc;border-radius:.5rem;margin:1rem 0;padding:1rem}
+pre{white-space:pre-wrap;word-break:break-word;background:#f6f6f6;padding:.5rem;min-height:1.5rem}
+</style>
+</head>
+<body>
+<h1>Oris</h1>
+
+<section>
+<h2>Transcribe</h2>
+<input type="file" id="transcribe-file" accept="audio/*,.wav">
+<button id="transcribe-btn">Transcribe</button>
+<pre id="transcribe-result"></pre>
+</section>
+
+<section>
+<h2>Synthesize</h2>
+<textarea id="synth-text" rows="3" cols="50" placeholder="Text to speak"></textarea><br>
+<label>Voice <select id="synth-voice"></select></label>
+<button id="synth-btn">Speak</button><br>
+<audio id="synth-audio" controls></audio>
+</section>
+
+<section>
+<h2>Stream transcription (WebSocket)</h2>
+<input type="file" id="stream-file" accept="audio/*,.wav">
+<button id="stream-btn">Stream</button>
+<pre id="stream-log"></pre>
+</section>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const show = (id, text) => { $(id).textContent = text; };
+
+$("transcribe-btn").onclick = async () => {
+  const file = $("transcribe-file").files[0];
+  if (!file) { show("transcribe-result", "pick a file first"); return; }
+  const form = new FormData();
+  form.append("file", file);
+  show("transcribe-result", "transcribing...");
+  try {
+    const res = await fetch("/v1/audio/transcriptions", { method: "POST", body: form });
+    show("transcribe-result", await res.text());
+  } catch (e) { show("transcribe-result", String(e)); }
+};
+
+fetch("/v1/audio/voices").then(r => r.json()).then(data => {
+  for (const v of data.voices || []) {
+    const opt = document.createElement("option");
+    opt.value = v.id; opt.textContent = v.name || v.id;
+    $("synth-voice").appendChild(opt);
+  }
+}).catch(e => console.error(e));
+
+$("synth-btn").onclick = async () => {
+  const res = await fetch("/v1/audio/speech", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      input: $("synth-text").value,
+      voice: $("synth-voice").value || undefined,
+      response_format: "wav"
+    })
+  });
+  if (!res.ok) { alert(await res.text()); return; }
+  $("synth-audio").src = URL.createObjectURL(await res.blob());
+};
+
+$("stream-btn").onclick = async () => {
+  const file = $("stream-file").files[0];
+  const log = $("stream-log");
+  if (!file) { log.textContent = "pick a file first"; return; }
+  log.textContent = "";
+  const decoded = await new AudioContext().decodeAudioData(await file.arrayBuffer());
+  const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * 16000), 16000);
+  const source = offline.createBufferSource();
+  source.buffer = decoded;
+  source.connect(offline.destination);
+  source.start();
+  const pcm = (await offline.startRendering()).getChannelData(0);
+  const ws = new WebSocket(
+    (location.protocol === "https:" ? "wss://" : "ws://") + location.host +
+    "/v1/audio/transcriptions/stream");
+  ws.binaryType = "arraybuffer";
+  ws.onmessage = ev => { log.textContent += ev.data + "\n"; };
+  ws.onerror = ev => { log.textContent += "error\n"; };
+  ws.onopen = () => {
+    for (let i = 0; i < pcm.length; i += 1600) {
+      const chunk = pcm.subarray(i, i + 1600);
+      const bytes = new Int16Array(chunk.length);
+      for (let j = 0; j < chunk.length; j++)
+        bytes[j] = Math.max(-32768, Math.min(32767, Math.round(chunk[j] * 32767)));
+      ws.send(bytes.buffer);
+    }
+    ws.close();
+  };
+};
+</script>
+</body>
+</html>
+"##;
+
+/// `connect-src` source for the demo page: the request host[:port]
+/// (the `Host` header, or the request URI authority) when present
+/// and made only of guard-safe characters, so the echoed value can
+/// never break out of the CSP header; otherwise just `'self'`.
+fn demo_connect_src(authority: Option<&str>) -> String {
+    match authority {
+        Some(a)
+            if !a.is_empty()
+                && a.len() <= 255
+                && a.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'.' | b'_' | b':' | b'[' | b']')
+                }) =>
+        {
+            format!("'self' ws://{a}")
+        }
+        _ => "'self'".to_string(),
+    }
+}
+
+/// `GET /`: the embedded demo page (see [`DEMO_HTML`]). Inline
+/// script/style are allowed by the page's own CSP; everything else
+/// is same-origin, and there is no cross-origin framing.
+async fn demo_page(uri: Uri, headers: HeaderMap) -> Response {
+    // Origin-form requests carry no URI authority; the Host header
+    // is the authority then. Absolute-form (proxies, tests) use it.
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()));
+    let csp = format!(
+        "default-src 'self'; script-src 'unsafe-inline'; \
+         style-src 'unsafe-inline'; connect-src {}; frame-ancestors 'none'",
+        demo_connect_src(host)
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, csp.as_str()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        DEMO_HTML,
+    )
+        .into_response()
 }
 
 /// Decode a 16 kHz mono 16-bit WAV into the STT input contract.
@@ -2546,6 +2706,7 @@ pub fn build_router_with_request_log_and_guard(
     guard: HostGuardConfig,
 ) -> Router {
     Router::new()
+        .route("/", get(demo_page))
         .route("/health", get(health))
         .route("/healthz", get(health))
         .route("/health/ready", get(ready))
@@ -5441,6 +5602,96 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["code"], "unknown_model", "{v}");
         assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    }
+
+    #[tokio::test]
+    async fn demo_page_at_root_html_csp_and_ids() {
+        let (status, headers, body) = send(
+            router(true),
+            Request::builder()
+                .uri("http://127.0.0.1:18111/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let html = String::from_utf8(body).unwrap();
+        assert!(html.contains("<title>Oris</title>"), "{html}");
+        for id in [
+            "transcribe-file",
+            "transcribe-btn",
+            "transcribe-result",
+            "synth-text",
+            "synth-voice",
+            "synth-btn",
+            "synth-audio",
+            "stream-file",
+            "stream-btn",
+            "stream-log",
+        ] {
+            assert!(html.contains(&format!("id=\"{id}\"")), "missing #{id}");
+        }
+        for needle in [
+            "/v1/audio/transcriptions",
+            "/v1/audio/speech",
+            "/v1/audio/voices",
+            "/v1/audio/transcriptions/stream",
+        ] {
+            assert!(html.contains(needle), "missing {needle}");
+        }
+        // No external assets: no remote script/style/image loads.
+        assert!(!html.contains("src=\"http"), "{html}");
+        assert!(!html.contains("href=\"http"), "{html}");
+        let ct = headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+        assert!(ct.starts_with("text/html"), "{ct}");
+        let csp = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("CSP header")
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert!(csp.contains("ws://127.0.0.1:18111"), "{csp}");
+        assert_eq!(
+            headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // Origin-form requests (real HTTP/1.1) carry no URI
+        // authority; the CSP host then comes from the Host header.
+        let (status, headers, _) = send(
+            router(true),
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "127.0.0.1:18112")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let csp = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("CSP header")
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("ws://127.0.0.1:18112"), "{csp}");
+    }
+
+    #[test]
+    fn demo_connect_src_sanitizes_authority() {
+        assert_eq!(
+            demo_connect_src(Some("127.0.0.1:8080")),
+            "'self' ws://127.0.0.1:8080"
+        );
+        assert_eq!(
+            demo_connect_src(Some("[::1]:8080")),
+            "'self' ws://[::1]:8080"
+        );
+        for bad in ["", "evil host", "a;b", "a'b", "a\"b", "a/b", "a\\b"] {
+            assert_eq!(demo_connect_src(Some(bad)), "'self'", "{bad:?}");
+        }
+        assert_eq!(demo_connect_src(None), "'self'");
     }
 
     #[tokio::test]
