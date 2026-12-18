@@ -4,6 +4,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 mod bench;
 mod config;
+mod doctor;
 mod models;
 mod request_log;
 mod serve;
@@ -45,6 +46,8 @@ enum Command {
     Models(models::ModelsArgs),
     /// Benchmark speech engines and the HTTP server.
     Bench(bench::BenchArgs),
+    /// Diagnose models directory, engines, and per-role model status.
+    Doctor(doctor::DoctorArgs),
 }
 
 fn main() {
@@ -83,6 +86,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some(Command::Doctor(args)) => match doctor::run(args, models_dir) {
+            Ok(0) => {}
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("oris doctor: {e}");
+                std::process::exit(1);
+            }
+        },
         None => {
             let _ = Cli::command().print_help();
             println!();

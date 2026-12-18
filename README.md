@@ -84,11 +84,16 @@ Warning: with default settings (20 reps, 3 warmups, and the full
 thread and concurrency sweeps) a complete benchmark run takes
 roughly 90 minutes.
 
-The binary provides three subcommands:
+The binary provides four subcommands:
 
 - `oris serve` — start the HTTP speech server.
 - `oris models` — list, download, and locate speech models.
 - `oris bench` — benchmark speech engines and the HTTP server.
+- `oris doctor` — read-only diagnostics: resolved models directory,
+  compiled engines, per-role (STT/TTS/streaming/VAD) model status
+  with fix commands; `--verify` sha256-checks present files. Exit
+  code is non-zero when a required role for the selected engine
+  (`--engine sherpa|nspeech`) is missing or invalid.
 
 ## Request logging
 

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `oris doctor [--verify] [--engine sherpa|nspeech]`: read-only
+  diagnostics printing version/compiled engines, the resolved
+  models directory and its source (flag/env/file/default), and
+  per-role STT/TTS/streaming/VAD status with sizes and exact
+  `oris models download ...` fix commands; `--verify` sha256-checks
+  every present registry file. Exit code 1 when a required role for
+  the selected engine is missing/invalid (streaming/VAD are optional).
 - `oris serve --auto` downloads missing registry models for the
   selected engine before loading it. `--auto` with `--offline` is a
   startup error.
