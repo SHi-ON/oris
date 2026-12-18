@@ -1,0 +1,12 @@
+services:
+  oris:
+    build: .
+    image: oris:0.1.0
+    ports:
+      - "127.0.0.1:18080:18080"
+    volumes:
+      - oris-models:/models
+    restart: unless-stopped
+
+volumes:
+  oris-models:
