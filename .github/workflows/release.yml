@@ -182,6 +182,22 @@ jobs:
           ls -lah dist
           tar -tzf "dist/${stem}.tar.gz"
 
+      - name: Smoke-test packaged tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.verify-tag.outputs.version }}"
+          stem="oris_${version}_${{ matrix.os }}_${{ matrix.arch }}"
+          bin="oris"
+          if [[ "${{ matrix.os }}" == "windows" ]]; then
+            bin="oris.exe"
+          fi
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+          tar -xzf "dist/${stem}.tar.gz" -C "${work}"
+          chmod +x .github/scripts/smoke-test.sh
+          ".github/scripts/smoke-test.sh" "${work}/${stem}/${bin}" "oris ${version} (engines: sherpa)"
+
       - name: Upload target archive artifact
         uses: actions/upload-artifact@v4
         with:
