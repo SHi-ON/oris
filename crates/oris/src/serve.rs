@@ -11,12 +11,12 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{
         DefaultBodyLimit, Multipart, Path, Request, State, WebSocketUpgrade,
         rejection::JsonRejection,
@@ -186,6 +186,8 @@ pub struct AppState {
     pub stream_max_seconds: u64,
     /// Monotonic counter for session ids (`s1`, `s2`, ...).
     pub stream_session_counter: Arc<AtomicU64>,
+    /// Counters served by `GET /v1/stats`; shared across clones.
+    pub stats: Arc<Stats>,
 }
 
 impl AppState {
@@ -208,8 +210,147 @@ impl AppState {
             max_stream_sessions: DEFAULT_MAX_STREAM_SESSIONS,
             stream_max_seconds: DEFAULT_STREAM_MAX_SECONDS,
             stream_session_counter: Arc::new(AtomicU64::new(0)),
+            stats: Arc::new(Stats::new()),
         }
     }
+}
+
+/// Counters served by `GET /v1/stats`.
+///
+/// Counting rules: `requests` counts attempted HTTP inference
+/// requests (OpenAI and raw transcribe/synthesize, including
+/// failures) plus successful WebSocket upgrades. `transcriptions`
+/// counts successful HTTP transcriptions (including the SSE
+/// routes at the point their transcript/session is accepted) and
+/// each non-empty WebSocket final segment. `syntheses` counts
+/// successful HTTP syntheses. Client errors are 4xx responses
+/// (including 413 and 429) from those handlers; server errors are
+/// 5xx. Latency samples are taken only for HTTP transcribe/
+/// synthesize successes (`engine_ms` when the engine reports one,
+/// otherwise the wall time around the engine call); WebSocket
+/// finals and streaming-SSE session starts carry no sample.
+/// Reading stats never counts itself.
+#[derive(Debug)]
+pub struct Stats {
+    started: Instant,
+    requests: AtomicU64,
+    transcriptions: AtomicU64,
+    syntheses: AtomicU64,
+    client_errors: AtomicU64,
+    server_errors: AtomicU64,
+    transcribe_latency_ms_sum: AtomicU64,
+    transcribe_latency_count: AtomicU64,
+    synthesize_latency_ms_sum: AtomicU64,
+    synthesize_latency_count: AtomicU64,
+    ws_active: AtomicI64,
+    ws_total: AtomicU64,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            requests: AtomicU64::new(0),
+            transcriptions: AtomicU64::new(0),
+            syntheses: AtomicU64::new(0),
+            client_errors: AtomicU64::new(0),
+            server_errors: AtomicU64::new(0),
+            transcribe_latency_ms_sum: AtomicU64::new(0),
+            transcribe_latency_count: AtomicU64::new(0),
+            synthesize_latency_ms_sum: AtomicU64::new(0),
+            synthesize_latency_count: AtomicU64::new(0),
+            ws_active: AtomicI64::new(0),
+            ws_total: AtomicU64::new(0),
+        }
+    }
+
+    fn inc_requests(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_transcription(&self, latency_ms: Option<u64>) {
+        self.transcriptions.fetch_add(1, Ordering::Relaxed);
+        if let Some(latency_ms) = latency_ms {
+            self.transcribe_latency_ms_sum
+                .fetch_add(latency_ms, Ordering::Relaxed);
+            self.transcribe_latency_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_synthesis(&self, latency_ms: u64) {
+        self.syntheses.fetch_add(1, Ordering::Relaxed);
+        self.synthesize_latency_ms_sum
+            .fetch_add(latency_ms, Ordering::Relaxed);
+        self.synthesize_latency_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_error(&self, status: StatusCode) {
+        if status.is_client_error() {
+            self.client_errors.fetch_add(1, Ordering::Relaxed);
+        } else if status.is_server_error() {
+            self.server_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn ws_upgrade(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.ws_total.fetch_add(1, Ordering::Relaxed);
+        self.ws_active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn ws_close(&self) {
+        self.ws_active.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(
+        &self,
+        inference_slots: usize,
+        inference_slots_free: usize,
+        stream_sessions_active: usize,
+    ) -> Value {
+        fn avg_ms(sum: u64, count: u64) -> f64 {
+            if count == 0 {
+                0.0
+            } else {
+                sum as f64 / count as f64
+            }
+        }
+        json!({
+            "requests": self.requests.load(Ordering::Relaxed),
+            "transcriptions": self.transcriptions.load(Ordering::Relaxed),
+            "syntheses": self.syntheses.load(Ordering::Relaxed),
+            "uptime_secs": self.started.elapsed().as_secs(),
+            "client_errors": self.client_errors.load(Ordering::Relaxed),
+            "server_errors": self.server_errors.load(Ordering::Relaxed),
+            "latency": {
+                "transcribe": {
+                    "count": self.transcribe_latency_count.load(Ordering::Relaxed),
+                    "avg_ms": avg_ms(
+                        self.transcribe_latency_ms_sum.load(Ordering::Relaxed),
+                        self.transcribe_latency_count.load(Ordering::Relaxed),
+                    ),
+                },
+                "synthesize": {
+                    "count": self.synthesize_latency_count.load(Ordering::Relaxed),
+                    "avg_ms": avg_ms(
+                        self.synthesize_latency_ms_sum.load(Ordering::Relaxed),
+                        self.synthesize_latency_count.load(Ordering::Relaxed),
+                    ),
+                },
+            },
+            "ws_active": self.ws_active.load(Ordering::Relaxed),
+            "ws_total": self.ws_total.load(Ordering::Relaxed),
+            "inference_slots": inference_slots,
+            "inference_slots_free": inference_slots_free,
+            "stream_sessions_active": stream_sessions_active,
+        })
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Engine cell that starts empty and is filled once the startup load
@@ -418,6 +559,26 @@ fn voices_json(state: &AppState) -> Value {
 
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
+}
+
+async fn get_stats(State(state): State<AppState>) -> Json<Value> {
+    let inference_slots_free = state.semaphore.available_permits();
+    let stream_sessions_active = state
+        .max_stream_sessions
+        .saturating_sub(state.stream_sessions.available_permits());
+    Json(
+        state
+            .stats
+            .snapshot(ENGINE_PERMITS, inference_slots_free, stream_sessions_active),
+    )
+}
+
+fn resolve_voice(state: &AppState, voice: Option<&str>) -> String {
+    voice
+        .map(str::to_string)
+        .or_else(|| state.default_voice.clone())
+        .or_else(|| state.engine.voices().first().map(|v| v.id.clone()))
+        .unwrap_or_default()
 }
 
 async fn ready(State(state): State<AppState>) -> impl IntoResponse {
@@ -652,6 +813,9 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
             "POST /v1/audio/transcriptions",
             "GET /v1/audio/transcriptions/stream",
             "POST /v1/audio/speech",
+            "GET /v1/stats",
+            "POST /v1/transcribe",
+            "POST /v1/synthesize",
         ],
     }))
 }
@@ -691,6 +855,107 @@ fn decode_wav(bytes: &[u8]) -> Result<Audio16kMono, ApiError> {
     Ok(Audio16kMono { samples })
 }
 
+/// Decode any WAV in the raw-route contract (4 kHz-384 kHz, any
+/// channel count, 8/16/24/32-bit int or 32-bit float) into 16 kHz
+/// mono f32: downmix by averaging channels, then linear-resample.
+/// The OpenAI route keeps the strict [`decode_wav`] guard; this is
+/// the raw `/v1/transcribe` route only. Audio over 30 minutes is
+/// 413 `audio_too_long`; under 1600 post-resample samples is the
+/// same 400 `invalid_audio` as the strict route.
+fn decode_wav_generalized(bytes: &[u8]) -> Result<Audio16kMono, ApiError> {
+    let mut reader = hound::WavReader::new(Cursor::new(bytes))
+        .map_err(|e| ApiError::invalid_audio(format!("invalid WAV: {e}")))?;
+    let spec = reader.spec();
+    if spec.channels == 0 {
+        return Err(ApiError::invalid_audio("invalid WAV: no audio channels"));
+    }
+    if !(4_000..=384_000).contains(&spec.sample_rate) {
+        return Err(ApiError::invalid_audio(format!(
+            "unsupported WAV sample rate {} Hz: expected 4000-384000 Hz",
+            spec.sample_rate
+        )));
+    }
+    let supported = match spec.sample_format {
+        hound::SampleFormat::Int => matches!(spec.bits_per_sample, 8 | 16 | 24 | 32),
+        hound::SampleFormat::Float => spec.bits_per_sample == 32,
+    };
+    if !supported {
+        return Err(ApiError::invalid_audio(format!(
+            "unsupported WAV samples: expected 8/16/24/32-bit integer or 32-bit float, got {:?} {}-bit",
+            spec.sample_format, spec.bits_per_sample
+        )));
+    }
+    let frames = u64::from(reader.duration());
+    if frames > 1_800u64 * u64::from(spec.sample_rate) {
+        return Err(ApiError::with_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "audio_too_long",
+            format!(
+                "audio duration {:.1}s exceeds the 30 minute limit",
+                frames as f64 / f64::from(spec.sample_rate)
+            ),
+        ));
+    }
+    let interleaved: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 8) => reader
+            .samples::<i8>()
+            .map(|s| s.map(|v| f32::from(v) / 128.0))
+            .collect::<Result<_, _>>(),
+        (hound::SampleFormat::Int, 16) => reader
+            .samples::<i16>()
+            .map(|s| s.map(|v| f32::from(v) / 32_768.0))
+            .collect::<Result<_, _>>(),
+        (hound::SampleFormat::Int, 24) => reader
+            .samples::<i32>()
+            .map(|s| s.map(|v| v as f64 / 8_388_608.0))
+            .collect::<Result<_, _>>()
+            .map(|v: Vec<f64>| v.into_iter().map(|x| x as f32).collect()),
+        (hound::SampleFormat::Int, 32) => reader
+            .samples::<i32>()
+            .map(|s| s.map(|v| v as f64 / 2_147_483_648.0))
+            .collect::<Result<_, _>>()
+            .map(|v: Vec<f64>| v.into_iter().map(|x| x as f32).collect()),
+        (hound::SampleFormat::Float, 32) => reader.samples::<f32>().collect::<Result<_, _>>(),
+        _ => {
+            return Err(ApiError::invalid_audio(format!(
+                "unsupported WAV samples: {:?} {}-bit",
+                spec.sample_format, spec.bits_per_sample
+            )));
+        }
+    }
+    .map_err(|e| ApiError::invalid_audio(format!("invalid WAV samples: {e}")))?;
+    let channels = spec.channels as usize;
+    let mono: Vec<f32> = if channels == 1 {
+        interleaved
+    } else {
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+            .collect()
+    };
+    let samples = if spec.sample_rate == 16_000 || mono.is_empty() {
+        mono
+    } else {
+        let out_len =
+            ((mono.len() as f64 * 16_000.0 / f64::from(spec.sample_rate)).round() as usize).max(1);
+        let step = f64::from(spec.sample_rate) / 16_000.0;
+        let last = mono.len() - 1;
+        (0..out_len)
+            .map(|i| {
+                let pos = i as f64 * step;
+                let idx = (pos.floor() as usize).min(last);
+                let frac = (pos - idx as f64) as f32;
+                let next = mono[(idx + 1).min(last)];
+                mono[idx] + (next - mono[idx]) * frac
+            })
+            .collect()
+    };
+    if samples.len() < 1600 {
+        return Err(ApiError::invalid_audio("invalid WAV: audio too short"));
+    }
+    Ok(Audio16kMono { samples })
+}
+
 /// Acquire one engine permit, or answer 429 `engine_busy`. The permit
 /// is held by the caller across the blocking engine call.
 fn acquire_engine_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
@@ -704,6 +969,20 @@ fn acquire_engine_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphore
 }
 
 async fn transcriptions(
+    State(state): State<AppState>,
+    multipart: Multipart,
+) -> Result<Response, ApiError> {
+    state.stats.inc_requests();
+    match transcriptions_inner(State(state.clone()), multipart).await {
+        Ok(response) => Ok(response),
+        Err(err) => {
+            state.stats.record_error(err.status);
+            Err(err)
+        }
+    }
+}
+
+async fn transcriptions_inner(
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<Response, ApiError> {
@@ -796,7 +1075,10 @@ async fn transcriptions(
         .await
         .map_err(|e| ApiError::internal(format!("stream session task failed: {e}")))?;
         match started {
-            Ok(session) => return Ok(transcriptions_sse_stream(session, audio, permit)),
+            Ok(session) => {
+                state.stats.record_transcription(None);
+                return Ok(transcriptions_sse_stream(session, audio, permit));
+            }
             Err(EngineError::Unsupported(_)) => {}
             Err(err) => return Err(ApiError::from(err)),
         }
@@ -804,10 +1086,17 @@ async fn transcriptions(
     let _permit = permit;
     let engine = state.engine.clone();
     let opts = TranscribeOpts { language };
+    let engine_started = Instant::now();
     let transcript = tokio::task::spawn_blocking(move || engine.transcribe(&audio, &opts))
         .await
         .map_err(|e| ApiError::internal(format!("transcription task failed: {e}")))?
         .map_err(ApiError::from)?;
+    let latency_ms = if transcript.engine_ms > 0 {
+        transcript.engine_ms
+    } else {
+        elapsed_ms(engine_started)
+    };
+    state.stats.record_transcription(Some(latency_ms));
     if stream_flag {
         // Batch SSE (sherpa, or a streaming start that answered
         // Unsupported): the whole transcript in one delta, then done.
@@ -1252,7 +1541,44 @@ fn encode_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, ApiError> {
     Ok(buffer.into_inner())
 }
 
+fn encode_wav_f32(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, ApiError> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut buffer = Cursor::new(Vec::new());
+    {
+        let mut writer = hound::WavWriter::new(&mut buffer, spec)
+            .map_err(|e| ApiError::internal(format!("encoding WAV: {e}")))?;
+        for &s in samples {
+            writer
+                .write_sample(s)
+                .map_err(|e| ApiError::internal(format!("encoding WAV: {e}")))?;
+        }
+        writer
+            .finalize()
+            .map_err(|e| ApiError::internal(format!("encoding WAV: {e}")))?;
+    }
+    Ok(buffer.into_inner())
+}
+
 async fn speech(
+    State(state): State<AppState>,
+    req: Result<Json<SpeechRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    state.stats.inc_requests();
+    match speech_inner(State(state.clone()), req).await {
+        Ok(response) => Ok(response),
+        Err(err) => {
+            state.stats.record_error(err.status);
+            Err(err)
+        }
+    }
+}
+
+async fn speech_inner(
     State(state): State<AppState>,
     req: Result<Json<SpeechRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -1296,15 +1622,15 @@ async fn speech(
         )));
     }
     let permit = acquire_engine_permit(&state)?;
-    let voice = req
-        .voice
-        .clone()
-        .or_else(|| state.default_voice.clone())
-        .or_else(|| state.engine.voices().first().map(|v| v.id.clone()))
-        .unwrap_or_default();
+    let voice = resolve_voice(&state, req.voice.as_deref());
+    let synth_started = Instant::now();
 
     if stream {
-        return speech_stream(state.engine.clone(), req.input, voice, speed, permit).await;
+        let result = speech_stream(state.engine.clone(), req.input, voice, speed, permit).await;
+        if result.is_ok() {
+            state.stats.record_synthesis(elapsed_ms(synth_started));
+        }
+        return result;
     }
     let _permit = permit;
 
@@ -1316,6 +1642,7 @@ async fn speech(
     .await
     .map_err(|e| ApiError::internal(format!("synthesis task failed: {e}")))?
     .map_err(ApiError::from)?;
+    state.stats.record_synthesis(elapsed_ms(synth_started));
 
     if format == "pcm" {
         let bytes = pcm_bytes(&audio.samples);
@@ -1411,6 +1738,171 @@ async fn speech_stream(
     )
         .into_response())
 }
+#[derive(Debug, Deserialize)]
+struct RawSynthesizeRequest {
+    text: String,
+    voice: Option<String>,
+    #[serde(default)]
+    seed: Option<Value>,
+    format: Option<String>,
+}
+
+async fn raw_transcribe(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
+    state.stats.inc_requests();
+    match raw_transcribe_inner(State(state.clone()), body).await {
+        Ok(response) => Ok(response),
+        Err(err) => {
+            state.stats.record_error(err.status);
+            Err(err)
+        }
+    }
+}
+
+async fn raw_transcribe_inner(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let decoded = tokio::task::spawn_blocking(move || decode_wav_generalized(&body))
+        .await
+        .map_err(|e| ApiError::internal(format!("decode task failed: {e}")))?;
+    let audio = decoded?;
+    let duration_ms = (audio.samples.len() as u64 * 1_000) / 16_000;
+    let duration_secs = audio.samples.len() as f64 / 16_000.0;
+    if let Some(cap) = state.max_audio_secs
+        && audio.samples.len() as u64 > cap * 16_000
+    {
+        return Err(ApiError::bad_request(format!(
+            "audio duration {duration_secs:.1}s exceeds the {} engine limit of {cap}s",
+            state.engine_name
+        )));
+    }
+    let permit = acquire_engine_permit(&state)?;
+    let _permit = permit;
+    let engine = state.engine.clone();
+    let engine_started = Instant::now();
+    let transcript = tokio::task::spawn_blocking(move || {
+        engine.transcribe(
+            &audio,
+            &TranscribeOpts {
+                language: Some("en".to_string()),
+            },
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("transcription task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    let processing_time_ms = if transcript.engine_ms > 0 {
+        transcript.engine_ms
+    } else {
+        elapsed_ms(engine_started)
+    };
+    state.stats.record_transcription(Some(processing_time_ms));
+    Ok(Json(json!({
+        "text": transcript.text,
+        "language": "en",
+        "duration_ms": duration_ms,
+        "processing_time_ms": processing_time_ms,
+    }))
+    .into_response())
+}
+
+async fn raw_synthesize(
+    State(state): State<AppState>,
+    req: Result<Json<RawSynthesizeRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    state.stats.inc_requests();
+    match raw_synthesize_inner(State(state.clone()), req).await {
+        Ok(response) => Ok(response),
+        Err(err) => {
+            state.stats.record_error(err.status);
+            Err(err)
+        }
+    }
+}
+
+/// Raw synthesize validation mirrors the speech handler (non-empty
+/// text, 4096-char cap, shared voice resolution) with one deliberate
+/// divergence: over-long text is 413 `text_too_long` here, while the
+/// OpenAI speech route keeps its existing 400 for the same cap.
+async fn raw_synthesize_inner(
+    State(state): State<AppState>,
+    req: Result<Json<RawSynthesizeRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(req) = req.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::payload_too_large(rejection.body_text())
+        } else {
+            ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                rejection.body_text(),
+            )
+        }
+    })?;
+    let _seed_ignored = &req.seed;
+    if req.text.trim().is_empty() {
+        return Err(ApiError::bad_request("`text` must not be empty"));
+    }
+    let text_chars = req.text.chars().count();
+    if text_chars > MAX_SPEECH_CHARS {
+        return Err(ApiError::with_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "text_too_long",
+            format!(
+                "`text` must be at most {MAX_SPEECH_CHARS} characters, got {text_chars}; \
+                 split it into shorter requests"
+            ),
+        ));
+    }
+    let format = req.format.as_deref().unwrap_or("wav");
+    let kind = match format {
+        "wav" => "wav",
+        "wav_f32" | "f32" | "float" => "wav_f32",
+        "pcm" | "pcm16" => "pcm",
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unsupported format `{other}`: expected `wav`, `wav_f32`, or `pcm`"
+            )));
+        }
+    };
+    let voice = resolve_voice(&state, req.voice.as_deref());
+    let permit = acquire_engine_permit(&state)?;
+    let _permit = permit;
+    let engine = state.engine.clone();
+    let input = req.text;
+    let synth_started = Instant::now();
+    let audio = tokio::task::spawn_blocking(move || {
+        engine.synthesize(&input, &voice, &SynthOpts { speed: 1.0 })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("synthesis task failed: {e}")))?
+    .map_err(ApiError::from)?;
+    state.stats.record_synthesis(elapsed_ms(synth_started));
+    if kind == "pcm" {
+        let rate = audio.sample_rate.to_string();
+        let bytes = pcm_bytes(&audio.samples);
+        return Ok((
+            [
+                ("content-type", "audio/L16"),
+                ("x-sample-rate", rate.as_str()),
+                ("x-channels", "1"),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
+    let samples = audio.samples;
+    let sample_rate = audio.sample_rate;
+    let encoded = if kind == "wav_f32" {
+        tokio::task::spawn_blocking(move || encode_wav_f32(&samples, sample_rate)).await
+    } else {
+        tokio::task::spawn_blocking(move || encode_wav(&samples, sample_rate)).await
+    }
+    .map_err(|e| ApiError::internal(format!("WAV encode task failed: {e}")))?;
+    let bytes = encoded?;
+    Ok(([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response())
+}
+
 /// One message from the socket task to the session thread. The
 /// session thread owns all recognizer state and is driven over this
 /// bounded channel (backpressure propagates to the TCP window; no
@@ -1717,6 +2209,7 @@ async fn run_stream_write_task(
     session_id: String,
     engine_name: String,
     mut outbound: tokio::sync::mpsc::Receiver<StreamOutbound>,
+    stats: Arc<Stats>,
 ) {
     let mut seq: u64 = 0;
     let mut ready_sent = false;
@@ -1742,6 +2235,9 @@ async fn run_stream_write_task(
             }
             StreamOutbound::Event(ev) => {
                 seq += 1;
+                if matches!(&ev, StreamEvent::Final { text, .. } if !text.trim().is_empty()) {
+                    stats.record_transcription(None);
+                }
                 let frame = stream_event_json(&session_id, seq, &ev);
                 if sink
                     .send(Message::Text(frame.to_string().into()))
@@ -1923,6 +2419,20 @@ async fn stream_transcriptions(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    match stream_transcriptions_inner(State(state.clone()), ws, headers).await {
+        Ok(response) => Ok(response),
+        Err(err) => {
+            state.stats.record_error(err.status);
+            Err(err)
+        }
+    }
+}
+
+async fn stream_transcriptions_inner(
+    State(state): State<AppState>,
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
         && !origin_is_loopback(origin)
     {
@@ -1972,10 +2482,13 @@ async fn stream_transcriptions(
     let engine = state.engine.clone();
     let engine_name = state.engine_name.clone();
     let max_seconds = state.stream_max_seconds;
+    let stats = state.stats.clone();
+    let write_stats = state.stats.clone();
     Ok(ws
         .max_message_size(STREAM_WS_MAX_MESSAGE_BYTES)
         .max_frame_size(STREAM_WS_MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
+            stats.ws_upgrade();
             let (inbound_tx, inbound_rx) =
                 tokio::sync::mpsc::channel::<StreamInbound>(STREAM_INBOUND_CAPACITY);
             let (outbound_tx, outbound_rx) =
@@ -1990,8 +2503,10 @@ async fn stream_transcriptions(
                 session_id,
                 engine_name,
                 outbound_rx,
+                write_stats,
             ));
             run_stream_read_task(stream, inbound_tx, read_outbound, max_seconds, permit).await;
+            stats.ws_close();
         })
         .into_response())
 }
@@ -2044,6 +2559,9 @@ pub fn build_router_with_request_log_and_guard(
             get(stream_transcriptions),
         )
         .route("/v1/audio/speech", post(speech))
+        .route("/v1/stats", get(get_stats))
+        .route("/v1/transcribe", post(raw_transcribe))
+        .route("/v1/synthesize", post(raw_synthesize))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(
@@ -4607,6 +5125,274 @@ mod tests {
         assert_eq!(v["error"]["code"], "engine_busy", "{v}");
     }
 
+    fn stats_request() -> Request<Body> {
+        Request::builder()
+            .uri("/v1/stats")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stats_counts_requests_errors_and_latency_not_itself() {
+        let app = build_router(stub_state());
+
+        let (status, _, body) = send(app.clone(), stats_request()).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["requests"], 0, "{v}");
+        assert_eq!(v["transcriptions"], 0, "{v}");
+        assert_eq!(v["syntheses"], 0, "{v}");
+        assert_eq!(v["client_errors"], 0, "{v}");
+        assert_eq!(v["server_errors"], 0, "{v}");
+        assert_eq!(
+            v["latency"]["transcribe"],
+            json!({"count": 0, "avg_ms": 0.0}),
+            "{v}"
+        );
+        assert_eq!(v["inference_slots"], 8, "{v}");
+        assert_eq!(v["inference_slots_free"], 8, "{v}");
+        assert_eq!(v["ws_active"], 0, "{v}");
+        assert_eq!(v["ws_total"], 0, "{v}");
+        assert!(v["uptime_secs"].as_u64().is_some(), "{v}");
+
+        let (status, _, _) = send(
+            app.clone(),
+            speech_request(json!({"input": "hello", "voice": "voice-a"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = send(
+            app.clone(),
+            speech_request(json!({"input": "hello", "voice": "nope"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (boundary, body) = multipart_wav(&wav_bytes(16_000, 1, 16_000));
+        let (status, _, _) = send(app.clone(), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (boundary, body) = multipart_wav(&wav_bytes(8_000, 1, 8_000));
+        let (status, _, _) = send(app.clone(), transcribe_request(&boundary, body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _, body) = send(app.clone(), stats_request()).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["requests"], 4, "{v}");
+        assert_eq!(v["transcriptions"], 1, "{v}");
+        assert_eq!(v["syntheses"], 1, "{v}");
+        assert_eq!(v["client_errors"], 2, "{v}");
+        assert_eq!(v["server_errors"], 0, "{v}");
+        assert_eq!(v["latency"]["transcribe"]["count"], 1, "{v}");
+        assert_eq!(v["latency"]["transcribe"]["avg_ms"], 1.0, "{v}");
+        assert_eq!(v["latency"]["synthesize"]["count"], 1, "{v}");
+        assert!(
+            v["latency"]["synthesize"]["avg_ms"].as_f64().is_some(),
+            "{v}"
+        );
+        assert_eq!(v["inference_slots_free"], 8, "{v}");
+
+        let (status, _, body) = send(app.clone(), stats_request()).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["requests"], 4, "reading stats must not count itself: {v}");
+    }
+
+    fn raw_transcribe_request(wav: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/transcribe")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(wav))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn raw_transcribe_44k_stereo_and_short_rejection() {
+        let (status, _, body) = send(
+            router(true),
+            raw_transcribe_request(wav_bytes(44_100, 2, 44_100)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["text"], "hello from stub (en)", "{v}");
+        assert_eq!(v["language"], "en", "{v}");
+        assert_eq!(v["duration_ms"], 1_000, "{v}");
+        assert_eq!(v["processing_time_ms"], 1, "{v}");
+
+        let (status, _, body) = send(
+            router(true),
+            raw_transcribe_request(wav_bytes(44_100, 2, 100)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "invalid_audio", "{v}");
+    }
+
+    #[test]
+    fn decode_wav_generalized_downmixes_resamples_and_scales() {
+        let decoded = decode_wav_generalized(&wav_bytes(44_100, 2, 44_100)).unwrap();
+        assert_eq!(decoded.samples.len(), 16_000);
+        let expected = 1_000.0f32 / 32_768.0;
+        assert!(
+            decoded.samples.iter().all(|s| (s - expected).abs() < 1e-6),
+            "stereo downmix of identical channels must keep the level"
+        );
+
+        let decoded = decode_wav_generalized(&wav_bytes(8_000, 1, 8_000)).unwrap();
+        assert_eq!(decoded.samples.len(), 16_000);
+
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 24,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::new(&mut buffer, spec).unwrap();
+            for _ in 0..16_000 {
+                w.write_sample(4_194_304i32).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let decoded = decode_wav_generalized(&buffer.into_inner()).unwrap();
+        assert!(
+            decoded.samples.iter().all(|s| (s - 0.5).abs() < 1e-6),
+            "24-bit half scale must decode to 0.5"
+        );
+
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut w = hound::WavWriter::new(&mut buffer, spec).unwrap();
+            for _ in 0..16_000 {
+                w.write_sample(0.25f32).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let decoded = decode_wav_generalized(&buffer.into_inner()).unwrap();
+        assert!(decoded.samples.iter().all(|s| (s - 0.25).abs() < 1e-6));
+
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 8,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::new(&mut buffer, spec).unwrap();
+            for _ in 0..16_000 {
+                w.write_sample(64i8).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let decoded = decode_wav_generalized(&buffer.into_inner()).unwrap();
+        assert!(decoded.samples.iter().all(|s| (s - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn decode_wav_generalized_rejects_over_30min_bad_rate_and_short() {
+        let mut wav = wav_bytes(16_000, 1, 16_000);
+        let data_bytes = (1_800u32 * 16_000 + 1) * 2;
+        wav[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+        wav[4..8].copy_from_slice(&(36 + data_bytes).to_le_bytes());
+        let err = decode_wav_generalized(&wav).unwrap_err();
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "audio_too_long");
+
+        let err = decode_wav_generalized(&wav_bytes(2_000, 1, 16_000)).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "invalid_audio");
+
+        let err = decode_wav_generalized(&wav_bytes(16_000, 1, 100)).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "invalid_audio");
+
+        let err = decode_wav_generalized(b"not a wav").unwrap_err();
+        assert_eq!(err.code, "invalid_audio");
+    }
+
+    fn raw_synthesize_request(payload: Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/synthesize")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn raw_synthesize_wav_pcm_and_f32_formats() {
+        let (status, headers, body) = send(
+            router(true),
+            raw_synthesize_request(json!({"text": "hello", "voice": "voice-a", "seed": 42})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "audio/wav");
+        let mut reader = hound::WavReader::new(Cursor::new(body)).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.sample_rate, 24_000);
+        assert_eq!(spec.bits_per_sample, 16);
+        assert_eq!(spec.sample_format, hound::SampleFormat::Int);
+        assert_eq!(reader.samples::<i16>().count(), 2_400);
+
+        let (status, headers, body) = send(
+            router(true),
+            raw_synthesize_request(json!({"text": "hello", "format": "pcm16"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "audio/L16");
+        assert_eq!(headers["x-sample-rate"], "24000");
+        assert_eq!(headers["x-channels"], "1");
+        assert_eq!(body.len(), 2_400 * 2);
+
+        let (status, _, body) = send(
+            router(true),
+            raw_synthesize_request(json!({"text": "hello", "voice": "voice-a", "format": "float"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut reader = hound::WavReader::new(Cursor::new(body)).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.sample_format, hound::SampleFormat::Float);
+        assert_eq!(spec.bits_per_sample, 32);
+        assert_eq!(reader.samples::<f32>().count(), 2_400);
+
+        let (status, _, body) = send(
+            router(true),
+            raw_synthesize_request(json!({"text": "hello", "format": "mp3"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("mp3"),
+            "{v}"
+        );
+
+        let (status, _, body) = send(
+            router(true),
+            raw_synthesize_request(json!({"text": "a".repeat(4_097)})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "text_too_long", "{v}");
+    }
+
     #[tokio::test]
     async fn models_list_get_and_unknown_model() {
         let (status, _, body) = send(
@@ -5358,6 +6144,39 @@ mod tests {
         assert_eq!(done["partials"], 1);
 
         assert_eq!(next_close_code(&mut ws).await, ClientCloseCode::Normal);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_session_counts_in_stats() {
+        let state = AppState::new(Arc::new(StubStreamEngine), Arc::new(AtomicBool::new(true)));
+        let stats = state.stats.clone();
+        let (url, server) = spawn_stream_server(build_router(state)).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let _ = next_json_of_type(&mut ws, "ready").await;
+
+        ws.send(ClientMessage::Text(
+            json!({"type": "stop"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let _ = next_json_of_type(&mut ws, "final").await;
+        let _ = next_json_of_type(&mut ws, "done").await;
+        assert_eq!(next_close_code(&mut ws).await, ClientCloseCode::Normal);
+        drop(ws);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stats.ws_active.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stats.ws_active.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.ws_total.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.transcriptions.load(Ordering::Relaxed),
+            1,
+            "one WS final counts as one transcription"
+        );
         server.abort();
     }
 
