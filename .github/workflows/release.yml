@@ -96,12 +96,19 @@ jobs:
             echo "Tag ${tag} does not match workspace version ${version} in Cargo.toml." >&2
             exit 1
           fi
-          if ! grep -Eq "^## \[(v)?${version}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}" CHANGELOG.md; then
+          if [[ -f CHANGELOG.md ]]; then
+            if ! grep -Eq "^## \[(v)?${version}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}" CHANGELOG.md; then
+              echo "CHANGELOG.md has no release section for ${version}." >&2
+              exit 1
+            fi
+          elif [[ -f "docs/release-notes-v${version}.md" ]]; then
+            echo "legacy release: no CHANGELOG.md at tag; release-notes doc present"
+          else
             echo "CHANGELOG.md has no release section for ${version}." >&2
             exit 1
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "Verified ${tag} against workspace version ${version} and CHANGELOG.md."
+          echo "Verified ${tag} against workspace version ${version} and release documentation."
 
   build-release-asset:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}

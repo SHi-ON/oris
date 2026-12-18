@@ -237,7 +237,7 @@ docker buildx imagetools inspect ghcr.io/shi-on/oris:X.Y.0
 
 Notes:
 
-- The workflow validates that the workspace `Cargo.toml` version matches the release tag, and that a changelog section for the version exists, before building anything.
+- The workflow validates that the workspace `Cargo.toml` version matches the release tag, and that a changelog section for the version exists, before building anything. Legacy exception: a tag tree with no `CHANGELOG.md` passes only if `docs/release-notes-v<version>.md` exists (grandfathers `v0.1.0`).
 - Release binaries are built with default features, which means the sherpa engine only. The nspeech engine is not built into the release tarballs. It is built manually on Linux when needed (the Docker image builds with `--features nspeech`), and nspeech tarballs are staged manually. See the comment at the top of the build matrix in `.github/workflows/release.yml`.
 - A failed workflow means release notes and the tag were published, but binary assets were not fully attached.
 
