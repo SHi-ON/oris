@@ -1239,3 +1239,281 @@ pub fn run(args: TuneArgs, models_dir_flag: Option<PathBuf>) -> Result<(), Strin
     println!("wrote [tune] to {}", config_target.display());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(model: &str, threads: u32, rtf: f64, accuracy: Option<f64>) -> Measurement {
+        Measurement {
+            model: model.to_string(),
+            threads,
+            load_ms: 10.0,
+            median_ms: rtf * 10_000.0,
+            rtf,
+            accuracy,
+        }
+    }
+
+    #[test]
+    fn runs_clamp_to_1_to_20() {
+        assert_eq!(clamp_runs(0), 1);
+        assert_eq!(clamp_runs(1), 1);
+        assert_eq!(clamp_runs(3), 3);
+        assert_eq!(clamp_runs(20), 20);
+        assert_eq!(clamp_runs(99), 20);
+    }
+
+    #[test]
+    fn threads_parse_clamps_and_dedupes() {
+        assert_eq!(
+            parse_threads_with_available("1,2,4,6", 6).unwrap(),
+            vec![1, 2, 4, 6]
+        );
+        assert_eq!(
+            parse_threads_with_available("1,2,4,6,99", 4).unwrap(),
+            vec![1, 2, 4]
+        );
+        assert_eq!(
+            parse_threads_with_available(" 4 , 4 ,2 ", 0).unwrap(),
+            vec![4, 2]
+        );
+        assert!(parse_threads_with_available("", 4).is_err());
+        assert!(parse_threads_with_available("1,,2", 4).is_err());
+        assert!(parse_threads_with_available("0", 4).is_err());
+        assert!(parse_threads_with_available("x", 4).is_err());
+    }
+
+    #[test]
+    fn word_accuracy_exact_partial_and_empty() {
+        assert_eq!(word_accuracy("Hello, world!", "hello world"), Some(1.0));
+        let acc = word_accuracy("hello brave world", "hello world").unwrap();
+        assert!(
+            (acc - 0.5).abs() < 1e-9,
+            "one insertion over 2 ref words: {acc}"
+        );
+        assert_eq!(word_accuracy("anything", ""), None);
+        assert_eq!(word_accuracy("", "hello world"), Some(0.0));
+    }
+
+    #[test]
+    fn pick_stt_prefers_accuracy_within_budget() {
+        // The accurate-but-slower cell wins over the fast inaccurate one.
+        let rows = vec![
+            row("fast", 6, 0.05, Some(0.80)),
+            row("accurate", 1, 0.25, Some(0.97)),
+        ];
+        let (pick, reason) = pick_stt(&rows).unwrap();
+        assert_eq!(pick.model, "accurate");
+        assert!(reason.contains("accuracy"), "{reason}");
+    }
+
+    #[test]
+    fn pick_stt_accuracy_tie_goes_to_fastest() {
+        // Within 0.02 accuracy of the best, the fastest RTF wins.
+        let rows = vec![
+            row("best-acc", 1, 0.28, Some(0.98)),
+            row("near-best-fast", 4, 0.10, Some(0.97)),
+            row("outside-fast", 6, 0.05, Some(0.90)),
+        ];
+        let (pick, _) = pick_stt(&rows).unwrap();
+        assert_eq!(pick.model, "near-best-fast");
+    }
+
+    #[test]
+    fn pick_stt_no_accuracy_prefers_lowest_threads_in_budget() {
+        let rows = vec![
+            row("t4", 4, 0.10, None),
+            row("t1-in", 1, 0.29, None),
+            row("t2", 2, 0.20, None),
+            row("t1-out", 1, 0.50, None),
+        ];
+        let (pick, reason) = pick_stt(&rows).unwrap();
+        assert_eq!(pick.model, "t1-in");
+        assert!(reason.contains("lowest thread"), "{reason}");
+    }
+
+    #[test]
+    fn pick_stt_none_in_budget_picks_fastest() {
+        let rows = vec![
+            row("slow", 1, 0.90, Some(0.99)),
+            row("fast", 6, 0.40, Some(0.50)),
+        ];
+        let (pick, reason) = pick_stt(&rows).unwrap();
+        assert_eq!(pick.model, "fast");
+        assert!(
+            reason.contains("no candidate within RTF budget"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn pick_stt_ignores_non_finite_and_empty() {
+        assert!(pick_stt(&[]).is_none());
+        let mut bad = row("bad", 1, f64::NAN, Some(1.0));
+        bad.median_ms = f64::INFINITY;
+        assert!(pick_stt(&[bad]).is_none());
+    }
+
+    #[test]
+    fn pick_tts_fastest_rtf() {
+        let rows = vec![
+            row("t1", 1, 0.40, None),
+            row("t4", 4, 0.15, None),
+            row("t2", 2, 0.25, None),
+        ];
+        let (pick, reason) = pick_tts(&rows).unwrap();
+        assert_eq!(pick.model, "t4");
+        assert!(reason.contains("fastest"), "{reason}");
+        assert!(pick_tts(&[]).is_none());
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oris-tune-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn yaml_write_preserves_other_keys_and_round_trips() {
+        let dir = tmpdir("roundtrip");
+        let path = dir.join("oris.yaml");
+        std::fs::write(
+            &path,
+            "engine: sherpa\nthreads: 4\nport: 18080\nnested:\n  a: [1, 2]\n",
+        )
+        .unwrap();
+        let stt = row("sherpa-whisper-tiny-en", 2, 0.12345, Some(0.98765));
+        let tts = row("sherpa-kokoro-int8-en", 4, 0.23456, None);
+        let value = tune_yaml_value(
+            EngineArg::Sherpa,
+            Some(&stt),
+            Some(&tts),
+            1_700_000_000,
+            "Test CPU",
+        );
+        write_tune_config(&path, value).unwrap();
+
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["engine"], serde_yaml::Value::String("sherpa".into()));
+        assert_eq!(parsed["threads"], serde_yaml::Value::Number(4.into()));
+        assert_eq!(parsed["port"], serde_yaml::Value::Number(18080.into()));
+        assert_eq!(
+            parsed["nested"]["a"][1],
+            serde_yaml::Value::Number(2.into())
+        );
+        let tune = &parsed["tune"];
+        assert_eq!(
+            tune["measured_unix"],
+            serde_yaml::Value::Number(1_700_000_000u64.into())
+        );
+        assert_eq!(
+            tune["machine"],
+            serde_yaml::Value::String("Test CPU".into())
+        );
+        assert_eq!(tune["engine"], serde_yaml::Value::String("sherpa".into()));
+        assert_eq!(
+            tune["stt_model"],
+            serde_yaml::Value::String(stt.model.clone())
+        );
+        assert_eq!(tune["stt_rtf"].as_f64(), Some(0.123));
+        assert_eq!(tune["stt_word_accuracy"].as_f64(), Some(0.988));
+        assert_eq!(tune["tts_rtf"].as_f64(), Some(0.235));
+
+        // The file also parses through the typed serve config.
+        let file =
+            crate::config::parse_config_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.engine.as_deref(), Some("sherpa"));
+        assert_eq!(
+            file.tune.expect("tune table").stt_model.as_deref(),
+            Some(stt.model.as_str())
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn yaml_write_only_measured_fields_and_new_file() {
+        let dir = tmpdir("only-measured");
+        let path = dir.join("sub/oris.yaml");
+        let tts = row("sherpa-kokoro-int8-en", 4, 0.2, None);
+        let value = tune_yaml_value(EngineArg::Sherpa, None, Some(&tts), 42, "unknown");
+        write_tune_config(&path, value).unwrap();
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let tune = parsed["tune"].as_mapping().expect("tune mapping");
+        assert!(!tune.contains_key(serde_yaml::Value::String("stt_model".into())));
+        assert!(!tune.contains_key(serde_yaml::Value::String("stt_rtf".into())));
+        assert!(tune.contains_key(serde_yaml::Value::String("tts_model".into())));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn yaml_write_refuses_non_mapping_root() {
+        let dir = tmpdir("nonmapping");
+        let path = dir.join("oris.yaml");
+        std::fs::write(&path, "- just\n- a\n- list\n").unwrap();
+        let value = tune_yaml_value(EngineArg::Sherpa, None, None, 1, "unknown");
+        let err = write_tune_config(&path, value).unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn config_target_precedence_and_fallback() {
+        let dir = tmpdir("target");
+        let cwd = dir.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let explicit = dir.join("explicit.yaml");
+        let env_cfg = dir.join("env.yaml");
+        // Explicit and env paths win even when the file is missing
+        // (tune creates them on save).
+        assert_eq!(
+            resolve_config_target(Some(&explicit), Some(&env_cfg), &cwd, None, None),
+            explicit
+        );
+        assert_eq!(
+            resolve_config_target(None, Some(&env_cfg), &cwd, None, None),
+            env_cfg
+        );
+        // A discovered existing file wins over the cwd fallback.
+        std::fs::write(cwd.join("oris.yaml"), "port: 1\n").unwrap();
+        assert_eq!(
+            resolve_config_target(None, None, &cwd, None, None),
+            cwd.join("oris.yaml")
+        );
+        std::fs::remove_file(cwd.join("oris.yaml")).unwrap();
+        assert_eq!(
+            resolve_config_target(None, None, &cwd, None, None),
+            cwd.join("oris.yaml")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn decode_sample_rejects_short_audio() {
+        let dir = tmpdir("short-sample");
+        let path = dir.join("short.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..4000 {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let err = decode_sample(&path).unwrap_err();
+        assert!(err.contains("at least 0.5 s"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
