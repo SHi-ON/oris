@@ -18,11 +18,11 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        DefaultBodyLimit, Multipart, Path, State, WebSocketUpgrade,
+        DefaultBodyLimit, Multipart, Path, Request, State, WebSocketUpgrade,
         rejection::JsonRejection,
         ws::{CloseFrame, Message, WebSocket},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -2009,9 +2009,26 @@ pub fn build_router(state: AppState) -> Router {
 
 /// Build the HTTP router with an explicit request-logging config
 /// (tests inject a capturing sink; `run` passes the env-resolved one).
+/// The Host/Origin guard resolves from the environment with no bound
+/// socket (loopback hosts on any port pass): `run` uses
+/// [`build_router_with_request_log_and_guard`] to name the real bind.
 pub fn build_router_with_request_log(
     state: AppState,
     request_log: crate::request_log::RequestLogConfig,
+) -> Router {
+    build_router_with_request_log_and_guard(
+        state,
+        request_log,
+        HostGuardConfig::from_env(None, None),
+    )
+}
+
+/// Build the HTTP router with an explicit request-logging config and
+/// Host/Origin guard config (see [`HostGuardConfig`]).
+pub fn build_router_with_request_log_and_guard(
+    state: AppState,
+    request_log: crate::request_log::RequestLogConfig,
+    guard: HostGuardConfig,
 ) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -2030,10 +2047,280 @@ pub fn build_router_with_request_log(
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(
+            guard,
+            host_origin_guard,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             request_log,
             crate::request_log::log_request,
         ))
         .with_state(state)
+}
+
+/// Env var listing extra allowed `Host` values (`name[:port]`, comma
+/// separated) beyond loopback and the bind host.
+pub const ALLOWED_HOSTS_ENV: &str = "ORIS_ALLOWED_HOSTS";
+/// Env var listing extra allowed `Origin` values (comma separated,
+/// compared verbatim after lowercasing and stripping a trailing
+/// slash) beyond loopback and the bind host.
+pub const ALLOWED_ORIGINS_ENV: &str = "ORIS_ALLOWED_ORIGINS";
+
+/// Configuration for [`host_origin_guard`]: the loopback posture for
+/// the HTTP surface (plan D3, vox access pattern) — a DNS-rebinding /
+/// browser-drive-by defence, not authentication.
+///
+/// `Host`, when present, must name a loopback host or the specific
+/// bind host, on the server port (a missing port reads as 80); when
+/// bound to a wildcard address (`0.0.0.0`/`::`) any IP-literal host
+/// on the server port passes. `Origin`, when present, must be an
+/// http(s) origin on a loopback/bind host at the server port, or
+/// match `ORIS_ALLOWED_ORIGINS` verbatim. Absent headers pass
+/// (non-browser clients send neither). The WebSocket upgrade route
+/// is exempt: it keeps its existing stricter loopback-Origin check.
+#[derive(Clone, Debug, Default)]
+pub struct HostGuardConfig {
+    /// Bind host as configured (lowercased, brackets stripped);
+    /// `None` when no socket is bound (tests/embedders).
+    pub bind_host: Option<String>,
+    /// Server port, when known. `None` skips the port check.
+    pub bind_port: Option<u16>,
+    /// `ORIS_ALLOWED_HOSTS` entries, lowercased (`name[:port]`).
+    pub allowed_hosts: Vec<String>,
+    /// `ORIS_ALLOWED_ORIGINS` entries, normalized (lowercased,
+    /// trailing slash stripped).
+    pub allowed_origins: Vec<String>,
+}
+
+impl HostGuardConfig {
+    /// Guard for a server bound at `bind_host`/`bind_port`, with the
+    /// allow-lists resolved from the environment.
+    pub fn from_env(bind_host: Option<String>, bind_port: Option<u16>) -> Self {
+        Self::from_env_values(
+            bind_host,
+            bind_port,
+            std::env::var_os(ALLOWED_HOSTS_ENV),
+            std::env::var_os(ALLOWED_ORIGINS_ENV),
+        )
+    }
+
+    /// [`Self::from_env`] over explicit values, for testing.
+    pub fn from_env_values(
+        bind_host: Option<String>,
+        bind_port: Option<u16>,
+        allowed_hosts: Option<std::ffi::OsString>,
+        allowed_origins: Option<std::ffi::OsString>,
+    ) -> Self {
+        Self {
+            bind_host: bind_host.map(|h| normalize_bind_host(&h)),
+            bind_port,
+            allowed_hosts: env_list(allowed_hosts.as_deref()),
+            allowed_origins: env_list(allowed_origins.as_deref())
+                .into_iter()
+                .map(|o| normalize_allowed_origin(&o))
+                .collect(),
+        }
+    }
+
+    fn port_ok(&self, effective_port: u16) -> bool {
+        self.bind_port.is_none_or(|p| p == effective_port)
+    }
+
+    /// True when `host` (lowercased, brackets stripped) passes the
+    /// loopback/bind/wildcard rules at `effective_port`.
+    fn host_passes(&self, host: &str, effective_port: u16) -> bool {
+        if !self.port_ok(effective_port) {
+            return false;
+        }
+        if let Some(bind) = &self.bind_host
+            && is_wildcard_bind(bind)
+        {
+            return host.parse::<IpAddr>().is_ok();
+        }
+        if is_loopback_host(host) {
+            return true;
+        }
+        self.bind_host
+            .as_deref()
+            .is_some_and(|bind| host_equals(host, bind))
+    }
+
+    /// True when a `Host` header value is allowed.
+    pub fn host_is_allowed(&self, value: &str) -> bool {
+        let Some((host, port)) = split_host_port(value) else {
+            return false;
+        };
+        let effective = port.unwrap_or(80);
+        for entry in &self.allowed_hosts {
+            let Some((entry_host, entry_port)) = split_host_port(entry) else {
+                continue;
+            };
+            if !host_equals(&host, &entry_host) {
+                continue;
+            }
+            match entry_port {
+                Some(p) if p == effective => return true,
+                Some(_) => continue,
+                None if self.port_ok(effective) => return true,
+                None => continue,
+            }
+        }
+        self.host_passes(&host, effective)
+    }
+
+    /// True when an `Origin` header value is allowed: a verbatim
+    /// env-list match, else an http(s) loopback/bind origin at the
+    /// server port. `null`, `file:` and non-http(s) origins fail.
+    pub fn origin_is_allowed(&self, value: &str) -> bool {
+        if self
+            .allowed_origins
+            .iter()
+            .any(|o| o == &normalize_allowed_origin(value))
+        {
+            return true;
+        }
+        let Some((scheme, authority)) = value.trim().split_once("://") else {
+            return false;
+        };
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return false;
+        }
+        let authority = authority.split('/').next().unwrap_or("");
+        let Some((host, port)) = split_host_port(authority) else {
+            return false;
+        };
+        let effective = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+        self.host_passes(&host, effective)
+    }
+}
+
+fn normalize_bind_host(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(stripped) => stripped.to_string(),
+        None => host,
+    }
+}
+
+fn env_list(value: Option<&std::ffi::OsStr>) -> Vec<String> {
+    value.and_then(|v| v.to_str()).map_or_else(Vec::new, |s| {
+        s.split(',')
+            .map(|item| item.trim().to_ascii_lowercase())
+            .filter(|item| !item.is_empty())
+            .collect()
+    })
+}
+
+/// Normalized verbatim origin comparison form: trimmed, trailing
+/// slashes stripped, whole value lowercased (vox pattern).
+fn normalize_allowed_origin(value: &str) -> String {
+    value.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Split a `host[:port]` authority (IPv6 in brackets) into a
+/// lowercased host and optional port. `None` on malformed input
+/// (empty host, unparseable port, junk after `]`).
+fn split_host_port(value: &str) -> Option<(String, Option<u16>)> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        if host.is_empty() {
+            return None;
+        }
+        let tail = &rest[end + 1..];
+        if tail.is_empty() {
+            return Some((host.to_string(), None));
+        }
+        return Some((host.to_string(), Some(parse_port(tail.strip_prefix(':')?)?)));
+    }
+    if value.matches(':').count() == 1 {
+        let (host, port) = value.split_once(':')?;
+        if host.is_empty() {
+            return None;
+        }
+        return Some((host.to_string(), Some(parse_port(port)?)));
+    }
+    // No colon, or a bare IPv6 literal: the host with no port.
+    Some((value, None))
+}
+
+fn parse_port(value: &str) -> Option<u16> {
+    if value.is_empty() {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn host_equals(a: &str, b: &str) -> bool {
+    a == b
+        || (a
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| Some(ip) == b.parse::<IpAddr>().ok()))
+}
+
+fn is_wildcard_bind(host: &str) -> bool {
+    host == "0.0.0.0" || host == "::"
+}
+
+fn add_nosniff(response: &mut Response) {
+    response.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+}
+
+fn guard_reject(code: &'static str, message: String) -> Response {
+    let mut response = ApiError::with_code(StatusCode::FORBIDDEN, code, message).into_response();
+    add_nosniff(&mut response);
+    response
+}
+
+/// Host/Origin guard middleware (see [`HostGuardConfig`]). Applied
+/// to the HTTP routes only: the WebSocket upgrade path is skipped
+/// here and keeps the handler's own Origin check. Every response
+/// leaving the guard (pass or reject) carries
+/// `X-Content-Type-Options: nosniff`.
+async fn host_origin_guard(
+    State(config): State<HostGuardConfig>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.uri().path() != "/v1/audio/transcriptions/stream" {
+        if let Some(host) = req.headers().get(header::HOST) {
+            let allowed = host.to_str().is_ok_and(|h| config.host_is_allowed(h));
+            if !allowed {
+                return guard_reject(
+                    "host_not_allowed",
+                    format!(
+                        "Host {:?} is not allowed; expected a loopback or bind host \
+                         on the server port (or list it in {ALLOWED_HOSTS_ENV})",
+                        host.to_str().unwrap_or("<invalid>")
+                    ),
+                );
+            }
+        }
+        if let Some(origin) = req.headers().get(header::ORIGIN) {
+            let allowed = origin.to_str().is_ok_and(|o| config.origin_is_allowed(o));
+            if !allowed {
+                return guard_reject(
+                    "origin_not_allowed",
+                    format!(
+                        "Origin {:?} is not allowed; expected an http(s) loopback \
+                         or bind origin on the server port (or list it in \
+                         {ALLOWED_ORIGINS_ENV})",
+                        origin.to_str().unwrap_or("<invalid>")
+                    ),
+                );
+            }
+        }
+    }
+    let mut response = next.run(req).await;
+    add_nosniff(&mut response);
+    response
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -2563,13 +2850,17 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
 
     let ready_shutdown = Arc::clone(&ready);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let serving = axum::serve(listener, build_router_with_request_log(state, request_log))
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            ready_shutdown.store(false, Ordering::SeqCst);
-            eprintln!("oris serve: shutdown signal received, shutting down");
-            let _ = shutdown_tx.send(());
-        });
+    let guard = HostGuardConfig::from_env(Some(resolved.host.clone()), Some(resolved.port));
+    let serving = axum::serve(
+        listener,
+        build_router_with_request_log_and_guard(state, request_log, guard),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        ready_shutdown.store(false, Ordering::SeqCst);
+        eprintln!("oris serve: shutdown signal received, shutting down");
+        let _ = shutdown_tx.send(());
+    });
     let mut serving_task = tokio::spawn(async move { serving.await });
 
     let load_result = async move {
@@ -3219,6 +3510,162 @@ mod tests {
         assert!(lines[0].contains("path=/v1/audio/voices"), "{}", lines[0]);
         assert!(lines[0].contains("status=200"), "{}", lines[0]);
         assert!(!lines[0].contains("secret"), "{}", lines[0]);
+    }
+
+    fn guard_config() -> HostGuardConfig {
+        HostGuardConfig::from_env_values(Some("127.0.0.1".to_string()), Some(18112), None, None)
+    }
+
+    fn guard_router(config: HostGuardConfig) -> Router {
+        build_router_with_request_log_and_guard(
+            stub_state(),
+            crate::request_log::RequestLogConfig::new(
+                false,
+                false,
+                crate::request_log::RequestLogConfig::stderr_sink(),
+            ),
+            config,
+        )
+    }
+
+    fn guarded_request(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut builder = Request::builder().uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn host_origin_guard_matrix() {
+        let app = guard_router(guard_config());
+        // (headers, expected status, expected envelope code if any)
+        type Case<'a> = (&'a [(&'a str, &'a str)], StatusCode, Option<&'a str>);
+        let cases: &[Case] = &[
+            (&[], StatusCode::OK, None),
+            (&[("host", "localhost:18112")], StatusCode::OK, None),
+            (&[("host", "127.0.0.1:18112")], StatusCode::OK, None),
+            (&[("host", "[::1]:18112")], StatusCode::OK, None),
+            (
+                &[("host", "evil.example:18112")],
+                StatusCode::FORBIDDEN,
+                Some("host_not_allowed"),
+            ),
+            // Missing port reads as 80, which is not the server port.
+            (
+                &[("host", "localhost")],
+                StatusCode::FORBIDDEN,
+                Some("host_not_allowed"),
+            ),
+            (
+                &[("host", "localhost:9999")],
+                StatusCode::FORBIDDEN,
+                Some("host_not_allowed"),
+            ),
+            (
+                &[("host", "localhost:notaport")],
+                StatusCode::FORBIDDEN,
+                Some("host_not_allowed"),
+            ),
+            (
+                &[("origin", "http://localhost:18112")],
+                StatusCode::OK,
+                None,
+            ),
+            (
+                &[("origin", "https://127.0.0.1:18112")],
+                StatusCode::OK,
+                None,
+            ),
+            (
+                &[("origin", "https://evil.example:18112")],
+                StatusCode::FORBIDDEN,
+                Some("origin_not_allowed"),
+            ),
+            (
+                &[("origin", "null")],
+                StatusCode::FORBIDDEN,
+                Some("origin_not_allowed"),
+            ),
+            (
+                &[("origin", "file:///tmp")],
+                StatusCode::FORBIDDEN,
+                Some("origin_not_allowed"),
+            ),
+            // Origin without a port defaults to the scheme port (80).
+            (
+                &[("origin", "http://localhost")],
+                StatusCode::FORBIDDEN,
+                Some("origin_not_allowed"),
+            ),
+        ];
+        for (headers, expected, code) in cases {
+            let (status, resp_headers, body) =
+                send(app.clone(), guarded_request("/health", headers)).await;
+            assert_eq!(status, *expected, "{headers:?} -> {body:?}");
+            assert_eq!(
+                resp_headers
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "{headers:?}"
+            );
+            if let Some(code) = code {
+                let text = String::from_utf8_lossy(&body);
+                assert!(text.contains(&format!("\"code\":\"{code}\"")), "{text}");
+            }
+        }
+        // The WebSocket upgrade route is exempt from this guard (it
+        // keeps its own Origin check in the handler): a bad Host
+        // there must not surface as `host_not_allowed`.
+        let (status, _, body) = send(
+            app,
+            guarded_request(
+                "/v1/audio/transcriptions/stream",
+                &[("host", "evil.example:18112")],
+            ),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&body);
+        assert_ne!(status, StatusCode::OK);
+        assert!(!text.contains("host_not_allowed"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn host_origin_guard_env_extras_and_wildcard() {
+        let config = HostGuardConfig::from_env_values(
+            Some("127.0.0.1".to_string()),
+            Some(18112),
+            Some(" Desk.Local:18112 , plain.local ".into()),
+            Some("https://App.Example.COM/".into()),
+        );
+        assert_eq!(config.allowed_hosts, ["desk.local:18112", "plain.local"]);
+        assert_eq!(config.allowed_origins, ["https://app.example.com"]);
+        let app = guard_router(config);
+        for (headers, expected) in [
+            (&[][..], StatusCode::OK),
+            (&[("host", "desk.local:18112")][..], StatusCode::OK),
+            (&[("host", "plain.local:18112")][..], StatusCode::OK),
+            (&[("host", "plain.local:9999")][..], StatusCode::FORBIDDEN),
+            (&[("origin", "https://app.example.com")][..], StatusCode::OK),
+            (
+                &[("origin", "HTTPS://APP.EXAMPLE.COM/")][..],
+                StatusCode::OK,
+            ),
+        ] {
+            let (status, _, _) = send(app.clone(), guarded_request("/health", headers)).await;
+            assert_eq!(status, expected, "{headers:?}");
+        }
+        // Wildcard bind: any IP-literal host on the server port
+        // passes; names still do not.
+        let wildcard =
+            HostGuardConfig::from_env_values(Some("0.0.0.0".to_string()), Some(18112), None, None);
+        assert!(wildcard.host_is_allowed("203.0.113.9:18112"));
+        assert!(wildcard.host_is_allowed("[2001:db8::1]:18112"));
+        assert!(!wildcard.host_is_allowed("evil.example:18112"));
+        assert!(!wildcard.host_is_allowed("203.0.113.9"));
+        assert!(wildcard.origin_is_allowed("http://203.0.113.9:18112"));
+        assert!(!wildcard.origin_is_allowed("http://evil.example:18112"));
     }
 
     /// Drive `req` through the router; returns (status, headers, body).
