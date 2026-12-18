@@ -25,6 +25,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[tune]` table of `oris.yaml`, preserving other keys. `--dry-run`
   enumerates installed candidates without loading engines; `--no-save`
   measures without writing.
+- `GET /v1/stats`: aggregate serve counters (requests,
+  transcriptions, syntheses, client/server errors, average
+  transcribe/synthesize latency, uptime, inference slots, and
+  WebSocket session gauges). Reading stats does not count itself,
+  and no per-request data is exposed.
+- Raw-body endpoints: `POST /v1/transcribe` accepts a WAV body at
+  any sample rate from 4 kHz to 384 kHz and any channel count
+  (downmixed/resampled to 16 kHz mono, 30-minute cap returning
+  413), and `POST /v1/synthesize` accepts JSON
+  `{"text", "voice"?, "format"?}` with `wav`/`wav_f32`/`pcm`
+  formats, sharing the speech route's text and voice validation.
+- Embedded demo page at `GET /`: a single self-contained HTML page
+  (no external assets) for transcribing a file, synthesizing speech
+  with a voice chosen from `GET /v1/audio/voices`, and streaming a
+  file over the WebSocket endpoint, served with CSP, `nosniff`, and
+  `no-store` headers.
+- Host/Origin guard on the HTTP routes: `Host` must name a loopback
+  or bind host on the server port and `Origin`, when present, must
+  be an http(s) loopback or bind origin, with extra values allowed
+  through `ORIS_ALLOWED_HOSTS` and `ORIS_ALLOWED_ORIGINS`.
+  Rejections return 403 (`host_not_allowed`/`origin_not_allowed`)
+  and every response carries `X-Content-Type-Options: nosniff`. The
+  WebSocket route keeps its existing stricter Origin check. This is
+  not authentication.
 - `oris serve --auto` downloads missing registry models for the
   selected engine before loading it. `--auto` with `--offline` is a
   startup error.
@@ -75,6 +99,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loads, so `/health` (and its `/healthz` alias) answers 200 during
   load while `/health/ready` stays 503 until the engine is loaded and
   warmed up.
+
+### Changed
+
+- `oris serve` with the sherpa engine and no models installed now
+  starts with an empty engine (both directions answer 501) and
+  keeps answering `/health`, instead of exiting at startup.
+  Present-but-broken model sets still fail to load.
 
 ### Fixed
 

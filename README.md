@@ -36,6 +36,15 @@ download `nspeech-moonshine`, `nspeech-kokoro`, and
 `nspeech-silero-vad` (or use `--all`) before serving with
 `--engine nspeech`.
 
+Check a setup before serving (`doctor` is read-only; `--verify`
+sha256-checks installed files) and preview measured engine picks
+with `tune --dry-run` (no engines are loaded or files written):
+
+```sh
+./target/release/oris doctor --verify
+./target/release/oris tune --dry-run
+```
+
 Start the server. It binds to `127.0.0.1:18080` by default:
 
 ```sh
@@ -67,7 +76,9 @@ expects a 16 kHz mono WAV upload in the `file` field and returns JSON
 with a `text` field. `GET /v1/capabilities` reports the engine, voices,
 and sample rates of the running server.
 
-Other endpoints: `GET /health` and its alias `GET /healthz` report liveness, `GET /v1/models` and `GET /v1/models/{id}` list registry models, and `GET /v1/audio/transcriptions/stream` is a WebSocket streaming STT endpoint (binary 16 kHz PCM in, partial/final JSON events out). Transcriptions also accept multipart `response_format` values `verbose_json`, `text`, `srt`, and `vtt`, and `stream=true` for server-sent events. Speech accepts `"stream": true` with `response_format: "pcm"` for sentence-chunked PCM.
+Other endpoints: `GET /health` and its alias `GET /healthz` report liveness, `GET /v1/models` and `GET /v1/models/{id}` list registry models, and `GET /v1/audio/transcriptions/stream` is a WebSocket streaming STT endpoint (binary 16 kHz PCM in, partial/final JSON events out). Transcriptions also accept multipart `response_format` values `verbose_json`, `text`, `srt`, and `vtt`, and `stream=true` for server-sent events. Speech accepts `"stream": true` with `response_format: "pcm"` for sentence-chunked PCM. `GET /v1/stats` reports aggregate counters (requests by class, client/server errors, average transcribe/synthesize latency, uptime, inference slots in use, WebSocket sessions) with no per-request data. Raw-body aliases accept a WAV request body directly: `POST /v1/transcribe` takes any sample rate from 4 kHz to 384 kHz and any channel count (downmixed and resampled to 16 kHz mono, 30-minute cap) and returns `text`, `language`, `duration_ms`, and `processing_time_ms`; `POST /v1/synthesize` takes JSON `{"text": ..., "voice": ..., "format": ...}` with `format` of `wav` (default), `wav_f32`, or `pcm`. `GET /` serves an embedded demo page (transcribe, synthesize, and streaming forms, no external assets).
+
+HTTP requests pass a Host/Origin guard before routing: a `Host` header must name a loopback or bind host on the server port, and an `Origin` header, when present, must be an http(s) loopback or bind origin on the server port. Extra hosts can be listed in `ORIS_ALLOWED_HOSTS` (comma-separated `name[:port]`) and extra origins in `ORIS_ALLOWED_ORIGINS` (comma-separated). Rejected requests get 403 with code `host_not_allowed` or `origin_not_allowed`, and every response carries `X-Content-Type-Options: nosniff`. This guard is a DNS-rebinding and browser drive-by defence, not authentication: the server still has no auth and should stay on loopback (or a trusted bind) unless it sits behind a proxy that provides access control.
 
 Run the built-in benchmarks (see [Benchmarks](#benchmarks)). This
 reduced example runs in minutes, longer on loaded hosts. Before the
