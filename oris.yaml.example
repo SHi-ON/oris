@@ -9,3 +9,13 @@ port: 18080           # env ORIS_PORT
 models_dir: ./models  # env ORIS_MODELS_DIR, flag --models-dir
 voice:                # default TTS voice, flag --voice / env ORIS_VOICE
 auto: false           # auto-download models on startup, env ORIS_AUTO
+# `oris tune` writes its measured profile here (informational for serve):
+# tune:
+#   measured_unix: 0
+#   machine: unknown
+#   engine: sherpa
+#   stt_model: sherpa-whisper-tiny-en
+#   stt_rtf: 0.2
+#   stt_word_accuracy: 1.0
+#   tts_model: sherpa-kokoro-int8-en
+#   tts_rtf: 0.2

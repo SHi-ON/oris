@@ -14,6 +14,21 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// Measured profile written by `oris tune` into the `[tune]` table.
+/// Every field is optional: only measured directions are recorded,
+/// so a partial profile simply omits the other direction's keys.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+pub struct TuneConfig {
+    pub measured_unix: Option<u64>,
+    pub machine: Option<String>,
+    pub engine: Option<String>,
+    pub stt_model: Option<String>,
+    pub stt_rtf: Option<f64>,
+    pub stt_word_accuracy: Option<f64>,
+    pub tts_model: Option<String>,
+    pub tts_rtf: Option<f64>,
+}
+
 /// Keys recognized in `oris.yaml`. Unknown keys are ignored so newer
 /// files stay readable by older binaries.
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
@@ -26,6 +41,8 @@ pub struct FileConfig {
     pub voice: Option<String>,
     /// Auto-download missing models on startup (default false).
     pub auto: Option<bool>,
+    /// Measured profile from `oris tune`; informational for serve.
+    pub tune: Option<TuneConfig>,
 }
 
 /// Environment overrides, read once at startup. Empty or whitespace

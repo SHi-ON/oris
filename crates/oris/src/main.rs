@@ -8,6 +8,7 @@ mod doctor;
 mod models;
 mod request_log;
 mod serve;
+mod tune;
 
 /// Speech-to-text and text-to-speech server that runs entirely on CPU.
 #[derive(Parser)]
@@ -48,6 +49,8 @@ enum Command {
     Bench(bench::BenchArgs),
     /// Diagnose models directory, engines, and per-role model status.
     Doctor(doctor::DoctorArgs),
+    /// Measure installed models and record the best picks in oris.yaml.
+    Tune(tune::TuneArgs),
 }
 
 fn main() {
@@ -94,6 +97,12 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Some(Command::Tune(args)) => {
+            if let Err(e) = tune::run(args, models_dir) {
+                eprintln!("oris tune: {e}");
+                std::process::exit(1);
+            }
+        }
         None => {
             let _ = Cli::command().print_help();
             println!();

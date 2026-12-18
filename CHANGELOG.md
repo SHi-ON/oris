@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `oris models download ...` fix commands; `--verify` sha256-checks
   every present registry file. Exit code 1 when a required role for
   the selected engine is missing/invalid (streaming/VAD are optional).
+- `oris tune` measures installed models for the selected engine
+  (`--engine sherpa|nspeech`) across thread counts 1/2/4/6 (clamped to
+  the usable CPU count): median-of-`--runs` STT latency/RTF/word
+  accuracy against the bench fixture (or `--sample`, accuracy skipped)
+  and TTS RTF over the first fixture texts. Picks (STT accuracy within
+  RTF 0.30, TTS fastest) are written as measured-only values to the
+  `[tune]` table of `oris.yaml`, preserving other keys. `--dry-run`
+  enumerates installed candidates without loading engines; `--no-save`
+  measures without writing.
 - `oris serve --auto` downloads missing registry models for the
   selected engine before loading it. `--auto` with `--offline` is a
   startup error.

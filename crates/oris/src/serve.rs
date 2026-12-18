@@ -2473,6 +2473,22 @@ pub async fn run(args: ServeArgs, models_dir: Option<PathBuf>) -> Result<(), Str
         }
         None => crate::config::FileConfig::default(),
     };
+    if let (Some(path), Some(tune)) = (&config_path, &file.tune) {
+        eprintln!(
+            "oris serve: [tune] profile in {}: engine={:?} stt_model={:?} \
+             stt_rtf={:?} stt_word_accuracy={:?} tts_model={:?} tts_rtf={:?} \
+             measured_unix={:?} machine={:?} (from `oris tune`; informational only)",
+            path.display(),
+            tune.engine,
+            tune.stt_model,
+            tune.stt_rtf,
+            tune.stt_word_accuracy,
+            tune.tts_model,
+            tune.tts_rtf,
+            tune.measured_unix,
+            tune.machine
+        );
+    }
     let resolved = resolve_serve_config(&args, models_dir, &env, &file)?;
     let models_dir = resolved.models_dir.clone();
     validate_named_models(
