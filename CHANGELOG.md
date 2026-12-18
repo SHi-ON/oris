@@ -75,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   files, with a 1.25x margin), instead of filling the disk mid-download
   or mid-extraction.
 
-## [0.1.0] - 2026-12-17
+## [v0.1.0] - 2026-12-17
 
 ### Added
 
