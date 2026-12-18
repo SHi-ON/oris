@@ -1,0 +1,417 @@
+name: Release
+
+# Binary, checksum, attestation, and Docker publishing for Oris releases.
+# Release binaries use default features (sherpa only). The nspeech engine
+# is not built here: its speech/candle stack is validated manually on
+# Linux (the Docker image builds with --features nspeech, see DOCKER.md),
+# and nspeech tarballs are staged manually when needed. Models are never
+# included in tarballs or the image. They download at runtime (assets-v1).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build (for example v0.2.0)
+        required: true
+        type: string
+      publish:
+        description: Upload assets, attest, and push the Docker image
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve release inputs
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.release.tag_name }}"
+          checkout_ref="${{ github.event.release.tag_name }}"
+          publish="true"
+          prerelease="${{ github.event.release.prerelease }}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            tag="${{ inputs.tag }}"
+            checkout_ref="${GITHUB_SHA}"
+            publish="${{ inputs.publish }}"
+            prerelease="$(gh release view "${tag}" --repo "${{ github.repository }}" --json isPrerelease --jq '.isPrerelease' 2>/dev/null || echo false)"
+          fi
+          if [[ -z "${tag}" ]]; then
+            echo "No release tag provided." >&2
+            exit 1
+          fi
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag ${tag} is not in canonical vX.Y.0 form." >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${tag#v}" >> "${GITHUB_OUTPUT}"
+          echo "checkout_ref=${checkout_ref}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${publish}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+          echo "Preparing release assets for tag ${tag} from ${checkout_ref} (publish=${publish}, prerelease=${prerelease})"
+
+  verify-tag:
+    needs: [resolve-tag]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
+          fetch-depth: 0
+
+      - name: Verify tag matches workspace version and changelog
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.resolve-tag.outputs.tag }}"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "v${version}" != "${tag}" ]]; then
+            echo "Tag ${tag} does not match workspace version ${version} in Cargo.toml." >&2
+            exit 1
+          fi
+          if ! grep -Eq "^## \[(v)?${version}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}" CHANGELOG.md; then
+            echo "CHANGELOG.md has no release section for ${version}." >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "Verified ${tag} against workspace version ${version} and CHANGELOG.md."
+
+  build-release-asset:
+    name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    needs: [resolve-tag, verify-tag]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+          - os: darwin
+            arch: arm64
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+          - os: windows
+            arch: amd64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # Keep in sync with rust-toolchain.toml.
+          toolchain: "1.100.0"
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.rust_target }}"
+          ls -lah "target/${{ matrix.rust_target }}/release"
+
+      - name: Package release tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.verify-tag.outputs.version }}"
+          stem="oris_${version}_${{ matrix.os }}_${{ matrix.arch }}"
+          bin="oris"
+          if [[ "${{ matrix.os }}" == "windows" ]]; then
+            bin="oris.exe"
+          fi
+          mkdir -p "pkg/${stem}" dist
+          cp "target/${{ matrix.rust_target }}/release/${bin}" "pkg/${stem}/${bin}"
+          cp LICENSE "pkg/${stem}/LICENSE"
+          cat > "pkg/${stem}/README-models-note.txt" <<'EOF'
+          Oris release binary (sherpa engine, default features).
+
+          Models are not included in this tarball and are never shipped
+          in a release or Docker image. Download them at runtime with
+          the oris binary itself, for example:
+
+            oris models download sherpa-whisper-tiny-en sherpa-kokoro-int8-en sherpa-lexicon-en-us
+
+          or let the server fetch missing models on startup:
+
+            oris serve --auto
+
+          Downloads are verified against pinned SHA-256 hashes. The
+          nspeech GGUF models stay in the separate assets-v1 release.
+          This binary does not include the nspeech engine. Build with
+          cargo build --release --features nspeech for that engine.
+          EOF
+          tar -czf "dist/${stem}.tar.gz" -C pkg "${stem}"
+          ls -lah dist
+          tar -tzf "dist/${stem}.tar.gz"
+
+      - name: Upload target archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oris-release-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-assets:
+    name: Checksums, attestation, and release upload
+    needs: [resolve-tag, verify-tag, build-release-asset]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download target archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: oris-release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums and verify expected assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.verify-tag.outputs.version }}"
+          cd dist
+          for asset in \
+            "oris_${version}_linux_amd64.tar.gz" \
+            "oris_${version}_linux_arm64.tar.gz" \
+            "oris_${version}_darwin_arm64.tar.gz" \
+            "oris_${version}_windows_amd64.tar.gz"; do
+            if [[ ! -f "${asset}" ]]; then
+              echo "Missing release asset: ${asset}" >&2
+              exit 1
+            fi
+          done
+          sha256sum oris_*.tar.gz > checksums.txt
+          sha256sum -c checksums.txt
+          cat checksums.txt
+          ls -lah
+
+      - name: Upload assets to GitHub Release
+        if: needs.resolve-tag.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          files: |
+            dist/*.tar.gz
+            dist/checksums.txt
+          fail_on_no_files: true
+
+      - name: Attest release artifacts
+        if: needs.resolve-tag.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/checksums.txt
+
+  docker-amd64:
+    name: Docker linux/amd64
+    needs: [resolve-tag, verify-tag]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: needs.resolve-tag.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push linux/amd64 image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: ${{ needs.resolve-tag.outputs.publish == 'true' }}
+          load: ${{ needs.resolve-tag.outputs.publish != 'true' }}
+          tags: ghcr.io/shi-on/oris:${{ needs.verify-tag.outputs.version }}-amd64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  docker-arm64:
+    name: Docker linux/arm64
+    needs: [resolve-tag, verify-tag]
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: needs.resolve-tag.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Native arm64 runner, not QEMU cross-build. sherpa-onnx-sys
+      # build.rs picks its prebuilt archive from CARGO_CFG_TARGET_ARCH
+      # (linux-aarch64-static for aarch64-unknown-linux-gnu), and the
+      # Dockerfile builds with a plain cargo build and no --target, so
+      # this builder downloads the arm64 prebuilt for the arm64 image.
+      - name: Build and push linux/arm64 image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: ${{ needs.resolve-tag.outputs.publish == 'true' }}
+          load: ${{ needs.resolve-tag.outputs.publish != 'true' }}
+          tags: ghcr.io/shi-on/oris:${{ needs.verify-tag.outputs.version }}-arm64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  docker-manifest:
+    name: Publish multi-platform Docker manifest
+    needs: [resolve-tag, verify-tag, docker-amd64, docker-arm64]
+    if: needs.resolve-tag.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Create version manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.verify-tag.outputs.version }}"
+          docker buildx imagetools create \
+            -t "ghcr.io/shi-on/oris:${version}" \
+            "ghcr.io/shi-on/oris:${version}-amd64@${{ needs.docker-amd64.outputs.digest }}" \
+            "ghcr.io/shi-on/oris:${version}-arm64@${{ needs.docker-arm64.outputs.digest }}"
+
+      - name: Create latest manifest
+        if: needs.resolve-tag.outputs.prerelease != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.verify-tag.outputs.version }}"
+          docker buildx imagetools create \
+            -t "ghcr.io/shi-on/oris:latest" \
+            "ghcr.io/shi-on/oris:${version}-amd64@${{ needs.docker-amd64.outputs.digest }}" \
+            "ghcr.io/shi-on/oris:${version}-arm64@${{ needs.docker-arm64.outputs.digest }}"
+
+  releasemind-validate:
+    name: ReleaseMind validate-only (guarded)
+    needs: [resolve-tag, verify-tag]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Check ReleaseMind secrets
+        id: gate
+        shell: bash
+        env:
+          RELEASEMIND_API_BASE_URL: ${{ secrets.RELEASEMIND_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RELEASEMIND_API_BASE_URL}" ]]; then
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "ReleaseMind secrets are not configured. Skipping runbook automation. Release notes use the manual fallback in RELEASING.md (Option B or C)."
+          else
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+            echo "ReleaseMind secrets detected. Running validate-only runbook step."
+          fi
+
+      - name: Checkout
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.checkout_ref }}
+          fetch-depth: 0
+
+      - name: Resolve base tag
+        if: steps.gate.outputs.enabled == 'true'
+        id: base
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.resolve-tag.outputs.tag }}"
+          base_tag="$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fxv "${tag}" | head -n 1 || true)"
+          echo "base_tag=${base_tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run ReleaseMind runbook (validate-only)
+        if: steps.gate.outputs.enabled == 'true'
+        uses: Aureuma/releasemind/.github/actions/releasemind-release-runbook@d117d52422083f393fcc9bbf4b6884ac52e49e3c
+        with:
+          api_base_url: ${{ secrets.RELEASEMIND_API_BASE_URL }}
+          automation_token: ${{ secrets.RELEASEMIND_AUTOMATION_TOKEN }}
+          repo_full_name: ${{ github.repository }}
+          release_tag: ${{ needs.resolve-tag.outputs.tag }}
+          base_tag: ${{ steps.base.outputs.base_tag }}
+          changelog_path: CHANGELOG.md
+          publish: "false"
+          preflight_command: echo "Oris ReleaseMind preflight stub. Tag, workspace version, and changelog gates are enforced by the verify-tag job."
