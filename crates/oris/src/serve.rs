@@ -37,6 +37,11 @@ use oris_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// sherpa-onnx version reported by `GET /v1/capabilities`. Keep in sync
+/// with the `sherpa-onnx = "=2.0.4"` dependency in
+/// `crates/oris-sherpa/Cargo.toml`.
+const SHERPA_ONNX_VERSION: &str = "2.0.4";
+
 /// Hard request-body cap for every route (413 beyond this).
 const MAX_BODY_BYTES: usize = 50 * 1024 * 1024;
 
@@ -578,6 +583,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
                         at this base URL.",
         "openai_compatible": true,
         "engine": state.engine_name,
+        "sherpa_onnx": SHERPA_ONNX_VERSION,
         "capabilities": capability_list,
         "info": {
             "stt_sample_rate": info.stt_sample_rate,
@@ -3347,6 +3353,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["engine"], "stub");
+        let sherpa_onnx = v["sherpa_onnx"]
+            .as_str()
+            .unwrap_or_else(|| panic!("capabilities missing sherpa_onnx string: {v}"));
+        assert!(!sherpa_onnx.is_empty());
         assert_eq!(v["info"]["stt_sample_rate"], 16_000);
         assert_eq!(v["voices"][0]["id"], "voice-a");
         // Additive manifest fields (Odio-style): service/capability
