@@ -20,8 +20,6 @@
 //! loading any engine or writing; `--no-save` measures and prints but
 //! never writes.
 
-#![allow(dead_code, unused_imports)]
-
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -646,6 +644,299 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Decode a 16 kHz mono 16-bit WAV file into the STT input contract
+/// (the same strictness as the serve HTTP layer), with a context
+/// label for errors.
+fn decode_wav_file(path: &Path) -> Result<(Audio16kMono, f64), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let mut reader = hound::WavReader::new(Cursor::new(&bytes))
+        .map_err(|e| format!("decoding {}: {e}", path.display()))?;
+    let spec = reader.spec();
+    if spec.sample_rate != 16_000 || spec.channels != 1 {
+        return Err(format!(
+            "{}: expected 16000 Hz mono WAV, got {} Hz, {} channel(s)",
+            path.display(),
+            spec.sample_rate,
+            spec.channels
+        ));
+    }
+    if spec.sample_format != hound::SampleFormat::Int || spec.bits_per_sample != 16 {
+        return Err(format!(
+            "{}: expected 16-bit integer WAV samples, got {:?} {}-bit",
+            path.display(),
+            spec.sample_format,
+            spec.bits_per_sample
+        ));
+    }
+    let samples: Vec<f32> = reader
+        .samples::<i16>()
+        .map(|s| s.map(|v| f32::from(v) / 32_768.0))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("reading {} samples: {e}", path.display()))?;
+    if samples.is_empty() {
+        return Err(format!("{}: no audio samples", path.display()));
+    }
+    let duration_s = samples.len() as f64 / 16_000.0;
+    Ok((Audio16kMono { samples }, duration_s))
+}
+
+fn decode_sample(path: &Path) -> Result<(Audio16kMono, f64), String> {
+    let (audio, duration_s) = decode_wav_file(path)?;
+    if duration_s < MIN_SAMPLE_SECS {
+        return Err(format!(
+            "--sample {}: audio must be at least {MIN_SAMPLE_SECS:.1} s (got {duration_s:.3} s)",
+            path.display()
+        ));
+    }
+    Ok((audio, duration_s))
+}
+
+/// Resolve the bench fixture `0.wav` like `oris bench` does, but
+/// without downloading: the pinned file under `--fixtures-dir` first,
+/// then the same inner path inside an extracted whisper model under
+/// `--models-dir`. The sha256 is verified against the bench pin; on
+/// failure the error names the manual fetch in
+/// `benches/fixtures/stt/PROVENANCE.md`.
+fn fixture_audio(
+    fixtures_dir: &Path,
+    models_dir: &Path,
+) -> Result<(Audio16kMono, f64, PathBuf), String> {
+    let dest = fixtures_dir.join("stt").join("0.wav");
+    let candidates = [
+        dest.clone(),
+        models_dir.join("sherpa-onnx-whisper-tiny.en/test_wavs/0.wav"),
+        models_dir.join("sherpa-whisper-tiny-en/test_wavs/0.wav"),
+    ];
+    let mut notes: Vec<String> = Vec::new();
+    for candidate in &candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        match models::hash_file(candidate) {
+            Ok(actual) if actual == crate::bench::STT_FIXTURE_SHA256 => {
+                let (audio, duration_s) = decode_wav_file(candidate)?;
+                return Ok((audio, duration_s, candidate.clone()));
+            }
+            Ok(actual) => notes.push(format!(
+                "{} has sha256 {actual}, expected {}",
+                candidate.display(),
+                crate::bench::STT_FIXTURE_SHA256
+            )),
+            Err(e) => notes.push(format!("{}: {e}", candidate.display())),
+        }
+    }
+    Err(format!(
+        "STT fixture not found (expected sha256 {} at {}); tried: {}; \
+         fetch it per benches/fixtures/stt/PROVENANCE.md \
+         (curl -L -o /tmp/oris-fixture.tar.bz2 \
+         https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.en.tar.bz2, \
+         tar xjf /tmp/oris-fixture.tar.bz2 -C /tmp \
+         sherpa-onnx-whisper-tiny.en/test_wavs/0.wav, \
+         cp /tmp/sherpa-onnx-whisper-tiny.en/test_wavs/0.wav {}), \
+         or pass --sample <wav>",
+        crate::bench::STT_FIXTURE_SHA256,
+        dest.display(),
+        if notes.is_empty() {
+            "no candidate file exists".to_string()
+        } else {
+            notes.join("; ")
+        },
+        dest.display()
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTtsFixture {
+    #[allow(dead_code)]
+    id: Option<String>,
+    text: String,
+}
+
+/// First `TTS_FIXTURE_COUNT` non-empty texts from
+/// `fixtures_dir/tts.json`; built-in fallbacks when the file cannot
+/// be read (noted on stderr by the caller through the empty result).
+fn tts_texts(fixtures_dir: &Path) -> Vec<String> {
+    let path = fixtures_dir.join("tts.json");
+    if let Ok(contents) = std::fs::read_to_string(&path)
+        && let Ok(raw) = serde_json::from_str::<Vec<RawTtsFixture>>(&contents)
+    {
+        let texts: Vec<String> = raw
+            .into_iter()
+            .map(|entry| entry.text)
+            .filter(|text| !text.trim().is_empty())
+            .take(TTS_FIXTURE_COUNT)
+            .collect();
+        if !texts.is_empty() {
+            return texts;
+        }
+    }
+    eprintln!(
+        "oris tune: WARNING: no usable TTS fixtures at {}; using built-in texts",
+        path.display()
+    );
+    FALLBACK_TTS_TEXTS.iter().map(|s| s.to_string()).collect()
+}
+
+fn pick_voice(ids: &[String]) -> String {
+    for preferred in ["af_bella", "af_heart", "af"] {
+        if ids.iter().any(|id| id == preferred) {
+            return preferred.to_string();
+        }
+    }
+    ids.first().cloned().unwrap_or_default()
+}
+
+/// Load a one-direction engine for `kind` at `threads`. Sherpa loads
+/// its one-sided halves; nspeech loads the partial engine (its rayon
+/// pool is built once per process, so only the first thread count of
+/// a sweep can succeed there — see the module docs of oris-nspeech).
+fn load_measure_engine(
+    engine: EngineArg,
+    kind: Kind,
+    models_dir: &Path,
+    threads: u32,
+) -> Result<Box<dyn Engine>, String> {
+    let threads_i32 =
+        i32::try_from(threads).map_err(|_| format!("--threads {threads} is too large"))?;
+    match engine {
+        EngineArg::Sherpa => {
+            #[cfg(feature = "sherpa")]
+            {
+                let loaded = match kind {
+                    Kind::Stt => oris_sherpa::SherpaEngine::load_stt(models_dir, threads_i32),
+                    Kind::Tts => oris_sherpa::SherpaEngine::load_tts(models_dir, threads_i32),
+                };
+                loaded
+                    .map(|e| Box::new(e) as Box<dyn Engine>)
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(not(feature = "sherpa"))]
+            {
+                let _ = (kind, models_dir, threads_i32);
+                Err("engine `sherpa` is not available in this build; \
+                     rebuild with default features (`cargo build --release`)"
+                    .to_string())
+            }
+        }
+        EngineArg::Nspeech => {
+            #[cfg(feature = "nspeech")]
+            {
+                oris_nspeech::NspeechEngine::load_partial(models_dir, threads_i32)
+                    .map(|e| Box::new(e) as Box<dyn Engine>)
+                    .map_err(|e| {
+                        let message = e.to_string();
+                        if message.contains("already initialized") {
+                            format!(
+                                "{message}; the nspeech rayon pool is sized once per \
+                                 process, so sweep one --threads value per invocation \
+                                 (`oris tune --engine nspeech --threads {threads}`)"
+                            )
+                        } else {
+                            message
+                        }
+                    })
+            }
+            #[cfg(not(feature = "nspeech"))]
+            {
+                let _ = (kind, models_dir, threads_i32);
+                Err("engine `nspeech` requires the `nspeech` Cargo feature; \
+                     rebuild with `--features nspeech` \
+                     (`cargo build --release --features nspeech`)"
+                    .to_string())
+            }
+        }
+    }
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+struct SttOutcome {
+    median_ms: f64,
+    rtf: f64,
+    accuracy: Option<f64>,
+}
+
+fn measure_stt(
+    engine: &dyn Engine,
+    audio: &Audio16kMono,
+    duration_s: f64,
+    reference: Option<&str>,
+    runs: u32,
+) -> Result<SttOutcome, String> {
+    engine
+        .transcribe(audio, &TranscribeOpts::default())
+        .map_err(|e| format!("warmup transcription failed: {e}"))?;
+    let mut latencies: Vec<f64> = Vec::new();
+    let mut transcripts: Vec<String> = Vec::new();
+    for _ in 0..runs {
+        let start = Instant::now();
+        let transcript = engine
+            .transcribe(audio, &TranscribeOpts::default())
+            .map_err(|e| e.to_string())?;
+        latencies.push(elapsed_ms(start));
+        transcripts.push(transcript.text);
+    }
+    let median_ms = median(&latencies);
+    let accuracy = reference.and_then(|reference_text| {
+        modal_text(&transcripts).and_then(|text| word_accuracy(&text, reference_text))
+    });
+    Ok(SttOutcome {
+        median_ms,
+        rtf: median_ms / 1000.0 / duration_s,
+        accuracy,
+    })
+}
+
+struct TtsOutcome {
+    median_ms: f64,
+    rtf: f64,
+}
+
+fn measure_tts(
+    engine: &dyn Engine,
+    texts: &[String],
+    voice: &str,
+    runs: u32,
+) -> Result<TtsOutcome, String> {
+    let synth_all = |engine: &dyn Engine| -> Result<(f64, f64), String> {
+        let mut total_ms = 0.0;
+        let mut total_output_s = 0.0;
+        for text in texts {
+            let start = Instant::now();
+            let audio = engine
+                .synthesize(text, voice, &SynthOpts::default())
+                .map_err(|e| e.to_string())?;
+            total_ms += elapsed_ms(start);
+            if audio.sample_rate == 0 {
+                return Err("synthesis produced audio with sample rate 0".to_string());
+            }
+            total_output_s += audio.samples.len() as f64 / f64::from(audio.sample_rate);
+        }
+        Ok((total_ms, total_output_s))
+    };
+    let _ = synth_all(engine)?;
+    let mut totals_ms: Vec<f64> = Vec::new();
+    let mut rtfs: Vec<f64> = Vec::new();
+    for _ in 0..runs {
+        let (total_ms, total_output_s) = synth_all(engine)?;
+        if total_output_s <= 0.0 {
+            return Err("synthesis produced no audio".to_string());
+        }
+        totals_ms.push(total_ms);
+        rtfs.push(total_ms / 1000.0 / total_output_s);
+    }
+    Ok(TtsOutcome {
+        median_ms: median(&totals_ms),
+        rtf: median(&rtfs),
+    })
+}
+
+fn format_accuracy(accuracy: Option<f64>) -> String {
+    accuracy.map_or_else(|| "n/a".to_string(), |a| format!("{:.1}%", a * 100.0))
+}
+
 pub fn run(args: TuneArgs, models_dir_flag: Option<PathBuf>) -> Result<(), String> {
     #[cfg(not(feature = "nspeech"))]
     if args.engine == EngineArg::Nspeech {
@@ -779,5 +1070,172 @@ pub fn run(args: TuneArgs, models_dir_flag: Option<PathBuf>) -> Result<(), Strin
         println!("dry-run: no engines loaded, nothing written");
         return Ok(());
     }
-    Err("oris tune measurement is not available in this build yet".to_string())
+
+    let any_stt = installed.iter().any(|(c, ok)| c.kind == Kind::Stt && *ok);
+    let any_tts = installed.iter().any(|(c, ok)| c.kind == Kind::Tts && *ok);
+    let (stt_audio, stt_duration_s, reference): (Option<Audio16kMono>, f64, Option<&str>) =
+        if any_stt {
+            match &args.sample {
+                Some(path) => {
+                    let (audio, duration_s) = decode_sample(path)?;
+                    (Some(audio), duration_s, None)
+                }
+                None => {
+                    let (audio, duration_s, _) = fixture_audio(&args.fixtures_dir, &models_dir)?;
+                    (Some(audio), duration_s, Some(FIXTURE_REFERENCE_TEXT))
+                }
+            }
+        } else {
+            (None, 0.0, None)
+        };
+    let texts: Vec<String> = if any_tts {
+        tts_texts(&args.fixtures_dir)
+    } else {
+        Vec::new()
+    };
+
+    let mut stt_rows: Vec<Measurement> = Vec::new();
+    let mut tts_rows: Vec<Measurement> = Vec::new();
+    for (candidate, is_installed) in &installed {
+        if !is_installed {
+            println!(
+                "{} {} threads={} missing — skipped; install with: oris models download {}",
+                candidate.kind.label(),
+                candidate.model,
+                threads_csv,
+                candidate.download_hint
+            );
+            continue;
+        }
+        for &thread_count in &threads {
+            let load_start = Instant::now();
+            let engine =
+                match load_measure_engine(args.engine, candidate.kind, &models_dir, thread_count) {
+                    Ok(engine) => engine,
+                    Err(e) => {
+                        println!(
+                            "{} {} threads={} FAILED to load: {}",
+                            candidate.kind.label(),
+                            candidate.model,
+                            thread_count,
+                            e
+                        );
+                        continue;
+                    }
+                };
+            let load_ms = elapsed_ms(load_start);
+            let outcome = match candidate.kind {
+                Kind::Stt => {
+                    let audio = stt_audio.as_ref().expect("STT audio resolved above");
+                    measure_stt(engine.as_ref(), audio, stt_duration_s, reference, runs)
+                        .map(|o| (o.median_ms, o.rtf, o.accuracy))
+                }
+                Kind::Tts => {
+                    let voice_ids: Vec<String> =
+                        engine.voices().iter().map(|v| v.id.clone()).collect();
+                    let voice = pick_voice(&voice_ids);
+                    if voice.is_empty() {
+                        Err("engine reports no TTS voices".to_string())
+                    } else {
+                        measure_tts(engine.as_ref(), &texts, &voice, runs)
+                            .map(|o| (o.median_ms, o.rtf, None))
+                    }
+                }
+            };
+            match outcome {
+                Ok((median_ms, rtf, accuracy)) => {
+                    let row = Measurement {
+                        model: candidate.model.to_string(),
+                        threads: thread_count,
+                        load_ms,
+                        median_ms,
+                        rtf,
+                        accuracy,
+                    };
+                    match candidate.kind {
+                        Kind::Stt => {
+                            println!(
+                                "stt {} threads={} load={:.1}ms median={:.1}ms RTF={:.3} words={}",
+                                row.model,
+                                row.threads,
+                                row.load_ms,
+                                row.median_ms,
+                                row.rtf,
+                                format_accuracy(row.accuracy)
+                            );
+                            stt_rows.push(row);
+                        }
+                        Kind::Tts => {
+                            println!(
+                                "tts {} threads={} load={:.1}ms median={:.1}ms RTF={:.3}",
+                                row.model, row.threads, row.load_ms, row.median_ms, row.rtf
+                            );
+                            tts_rows.push(row);
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!(
+                        "{} {} threads={} FAILED: {}",
+                        candidate.kind.label(),
+                        candidate.model,
+                        thread_count,
+                        e
+                    );
+                }
+            }
+        }
+    }
+
+    let stt_pick = pick_stt(&stt_rows);
+    let tts_pick = pick_tts(&tts_rows);
+    match &stt_pick {
+        Some((row, reason)) => println!(
+            "Recommendation (stt): {} (threads={}) RTF={:.3} words={} — {}",
+            row.model,
+            row.threads,
+            row.rtf,
+            format_accuracy(row.accuracy),
+            reason
+        ),
+        None => println!("Recommendation (stt): none measured"),
+    }
+    match &tts_pick {
+        Some((row, reason)) => println!(
+            "Recommendation (tts): {} (threads={}) RTF={:.3} — {}",
+            row.model, row.threads, row.rtf, reason
+        ),
+        None => println!("Recommendation (tts): none measured"),
+    }
+
+    if stt_pick.is_none() && tts_pick.is_none() {
+        return Err(format!(
+            "no models were measured under {}; install with: {}",
+            models_dir.display(),
+            candidates
+                .iter()
+                .map(|c| format!("oris models download {}", c.download_hint))
+                .collect::<Vec<_>>()
+                .join(" && ")
+        ));
+    }
+
+    if args.no_save {
+        println!(
+            "not saving (--no-save): measured values not written to {}",
+            config_target.display()
+        );
+        return Ok(());
+    }
+
+    let tune_value = tune_yaml_value(
+        args.engine,
+        stt_pick.as_ref().map(|(row, _)| row),
+        tts_pick.as_ref().map(|(row, _)| row),
+        now_unix_secs(),
+        &machine_string(),
+    );
+    write_tune_config(&config_target, tune_value)?;
+    println!("wrote [tune] to {}", config_target.display());
+    Ok(())
 }
