@@ -88,10 +88,14 @@ impl SherpaEngine {
     /// the serve path: a half whose model files are missing degrades
     /// to `None` (with a stderr warning naming the download command)
     /// while the other half keeps serving; a half that is present
-    /// but unloadable (corrupt files) is a hard error, as is having
-    /// no half at all. Absent degrades, broken fails. The optional
-    /// streaming model follows [`SherpaStreamingStt::load_optional`]
-    /// (absent or broken both degrade to no streaming).
+    /// but unloadable (corrupt files) is a hard error. Having no
+    /// half at all also degrades: this returns an empty engine
+    /// (both halves `None`, so both directions answer
+    /// [`EngineError::Unsupported`]) instead of failing, so serve
+    /// stays up and reports not-ready halves rather than exiting.
+    /// Absent degrades, broken fails. The optional streaming model
+    /// follows [`SherpaStreamingStt::load_optional`] (absent or
+    /// broken both degrade to no streaming).
     pub fn load_partial(models_dir: &Path, threads: i32) -> Result<Self, EngineError> {
         if threads <= 0 {
             return Err(EngineError::Model(format!(
@@ -120,14 +124,6 @@ impl SherpaEngine {
             );
             None
         };
-        if stt.is_none() && tts.is_none() {
-            return Err(EngineError::Model(format!(
-                "no sherpa models found under {}: run \
-                 `oris models download sherpa-whisper-tiny-en sherpa-kokoro-int8-en \
-                 sherpa-lexicon-en-us` (or serve with `--auto`)",
-                models_dir.display()
-            )));
-        }
         Ok(Self {
             stt,
             tts,
@@ -246,9 +242,40 @@ mod tests {
             SherpaEngine::load as fn(&Path, i32) -> Result<SherpaEngine, EngineError>,
             SherpaEngine::load_stt,
             SherpaEngine::load_tts,
+            SherpaEngine::load_partial,
         ] {
             let err = load(Path::new("/nonexistent"), 0).err().expect("must fail");
             assert!(matches!(err, EngineError::Model(_)), "{err}");
         }
+    }
+
+    #[test]
+    fn load_partial_empty_models_dir_is_empty_engine() {
+        let root =
+            std::env::temp_dir().join(format!("oris-load-partial-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = SherpaEngine::load_partial(&root, 4)
+            .expect("both halves absent must degrade to an empty engine");
+        assert!(engine.stt.is_none(), "stt half must be None");
+        assert!(engine.tts.is_none(), "tts half must be None");
+        assert!(engine.streaming.is_none(), "streaming must be None");
+        let info = engine.info();
+        assert!(!info.stt_available);
+        assert!(!info.tts_available);
+        assert_eq!(info.stt_sample_rate, 0);
+        assert_eq!(info.tts_sample_rate, None);
+        let audio = Audio16kMono {
+            samples: vec![0.0; 1_600],
+        };
+        let err = engine
+            .transcribe(&audio, &TranscribeOpts::default())
+            .expect_err("empty STT half must not transcribe");
+        assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+        let err = engine
+            .synthesize("hello", "en_US-lessac-medium", &SynthOpts::default())
+            .expect_err("empty TTS half must not synthesize");
+        assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
