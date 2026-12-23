@@ -144,7 +144,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           # Keep in sync with rust-toolchain.toml.
-          toolchain: "1.100.0"
+          toolchain: "1.100.1"
           targets: ${{ matrix.rust_target }}
 
       - name: Build release binary

@@ -2069,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "oris"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "clap",
@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "oris-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bzip2 0.5.2",
  "libc",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "oris-nspeech"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "candle-core",
  "hound",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "oris-sherpa"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hound",
  "oris-core",
